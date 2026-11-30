@@ -1,0 +1,288 @@
+import json
+from datetime import datetime
+from sqlalchemy import Column, String, Integer, Float, Boolean, DateTime, Text, ForeignKey
+from sqlalchemy.orm import relationship
+from app.database import Base
+
+
+def _json_default(val):
+    return json.dumps(val) if val is not None else "{}"
+
+
+class JSONColumn(Text):
+    """Custom type that serializes/deserializes JSON for SQLite Text column."""
+    pass
+
+
+class Order(Base):
+    __tablename__ = "orders"
+
+    id = Column(String, primary_key=True, index=True)
+    order_number = Column(String, unique=True, index=True, nullable=False)
+    customer_name = Column(String, nullable=False)
+    customer_email = Column(String, nullable=False)
+    product = Column(String, nullable=False)
+    quantity = Column(Integer, default=1)
+    delivery_address = Column(String, nullable=False)
+    status = Column(String, default="created")
+    current_stage = Column(String, default="created")
+    total_amount = Column(Float, default=0.0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    sla_deadline = Column(DateTime, nullable=True)
+    is_demo = Column(Boolean, default=False)
+    metadata_ = Column("metadata", Text, default="{}")
+
+    events = relationship("OrderEvent", back_populates="order", cascade="all, delete-orphan")
+    incidents = relationship("Incident", back_populates="order", cascade="all, delete-orphan")
+    notifications = relationship("CustomerNotification", back_populates="order", cascade="all, delete-orphan")
+    audit_records = relationship("AuditRecord", back_populates="order")
+
+    @property
+    def metadata_dict(self):
+        try:
+            return json.loads(self.metadata_ or "{}")
+        except Exception:
+            return {}
+
+    @metadata_dict.setter
+    def metadata_dict(self, val):
+        self.metadata_ = json.dumps(val) if val else "{}"
+
+
+class OrderEvent(Base):
+    __tablename__ = "order_events"
+
+    id = Column(String, primary_key=True, index=True)
+    order_id = Column(String, ForeignKey("orders.id"), nullable=False)
+    event_type = Column(String, nullable=False)
+    stage = Column(String, nullable=False)
+    service = Column(String, nullable=False)
+    description = Column(Text, nullable=False)
+    status = Column(String, default="pending")  # success/failure/pending
+    http_status = Column(Integer, nullable=True)
+    response_time_ms = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    metadata_ = Column("metadata", Text, default="{}")
+
+    order = relationship("Order", back_populates="events")
+
+    @property
+    def metadata_dict(self):
+        try:
+            return json.loads(self.metadata_ or "{}")
+        except Exception:
+            return {}
+
+    @metadata_dict.setter
+    def metadata_dict(self, val):
+        self.metadata_ = json.dumps(val) if val else "{}"
+
+
+class Incident(Base):
+    __tablename__ = "incidents"
+
+    id = Column(String, primary_key=True, index=True)
+    incident_number = Column(String, unique=True, index=True, nullable=False)
+    order_id = Column(String, ForeignKey("orders.id"), nullable=False)
+    service = Column(String, nullable=False)
+    failure_type = Column(String, nullable=False)
+    failure_category = Column(String, default="technical")
+    severity = Column(String, default="medium")
+    risk_level = Column(String, default="medium")
+    status = Column(String, default="open")
+    root_cause = Column(Text, default="")
+    evidence_ = Column("evidence", Text, default="{}")
+    ai_confidence = Column(Float, default=0.0)
+    recommended_action = Column(String, default="")
+    recovery_policy = Column(String, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    resolved_at = Column(DateTime, nullable=True)
+    http_status_code = Column(Integer, nullable=True)
+    error_message = Column(Text, default="")
+    is_demo = Column(Boolean, default=False)
+
+    order = relationship("Order", back_populates="incidents")
+    recovery_actions = relationship("RecoveryAction", back_populates="incident", cascade="all, delete-orphan")
+    approvals = relationship("Approval", back_populates="incident", cascade="all, delete-orphan")
+    audit_records = relationship("AuditRecord", back_populates="incident")
+    notifications = relationship("CustomerNotification", back_populates="incident")
+    feedback = relationship("Feedback", back_populates="incident", cascade="all, delete-orphan")
+
+    @property
+    def evidence(self):
+        try:
+            return json.loads(self.evidence_ or "{}")
+        except Exception:
+            return {}
+
+    @evidence.setter
+    def evidence(self, val):
+        self.evidence_ = json.dumps(val) if val else "{}"
+
+
+class RecoveryAction(Base):
+    __tablename__ = "recovery_actions"
+
+    id = Column(String, primary_key=True, index=True)
+    incident_id = Column(String, ForeignKey("incidents.id"), nullable=False)
+    order_id = Column(String, ForeignKey("orders.id"), nullable=False)
+    action_type = Column(String, nullable=False)
+    description = Column(Text, nullable=False)
+    risk_level = Column(String, default="low")
+    status = Column(String, default="pending")
+    automatic = Column(Boolean, default=True)
+    policy_name = Column(String, default="")
+    retry_count = Column(Integer, default=0)
+    max_retries = Column(Integer, default=3)
+    result = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    executed_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    metadata_ = Column("metadata", Text, default="{}")
+
+    incident = relationship("Incident", back_populates="recovery_actions")
+    approvals = relationship("Approval", back_populates="recovery_action")
+
+    @property
+    def metadata_dict(self):
+        try:
+            return json.loads(self.metadata_ or "{}")
+        except Exception:
+            return {}
+
+    @metadata_dict.setter
+    def metadata_dict(self, val):
+        self.metadata_ = json.dumps(val) if val else "{}"
+
+
+class Approval(Base):
+    __tablename__ = "approvals"
+
+    id = Column(String, primary_key=True, index=True)
+    incident_id = Column(String, ForeignKey("incidents.id"), nullable=False)
+    recovery_action_id = Column(String, ForeignKey("recovery_actions.id"), nullable=False)
+    order_id = Column(String, ForeignKey("orders.id"), nullable=False)
+    proposed_action = Column(Text, nullable=False)
+    reason = Column(Text, nullable=False)
+    risk_level = Column(String, default="high")
+    evidence_ = Column("evidence", Text, default="{}")
+    status = Column(String, default="pending")
+    reviewer = Column(String, nullable=True)
+    reviewer_notes = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    reviewed_at = Column(DateTime, nullable=True)
+
+    incident = relationship("Incident", back_populates="approvals")
+    recovery_action = relationship("RecoveryAction", back_populates="approvals")
+
+    @property
+    def evidence(self):
+        try:
+            return json.loads(self.evidence_ or "{}")
+        except Exception:
+            return {}
+
+    @evidence.setter
+    def evidence(self, val):
+        self.evidence_ = json.dumps(val) if val else "{}"
+
+
+class AuditRecord(Base):
+    __tablename__ = "audit_records"
+
+    id = Column(String, primary_key=True, index=True)
+    incident_id = Column(String, ForeignKey("incidents.id"), nullable=True)
+    order_id = Column(String, ForeignKey("orders.id"), nullable=True)
+    action = Column(String, nullable=False)
+    actor = Column(String, default="system")
+    description = Column(Text, nullable=False)
+    metadata_ = Column("metadata", Text, default="{}")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    incident = relationship("Incident", back_populates="audit_records")
+    order = relationship("Order", back_populates="audit_records")
+
+    @property
+    def metadata_dict(self):
+        try:
+            return json.loads(self.metadata_ or "{}")
+        except Exception:
+            return {}
+
+    @metadata_dict.setter
+    def metadata_dict(self, val):
+        self.metadata_ = json.dumps(val) if val else "{}"
+
+
+class CustomerNotification(Base):
+    __tablename__ = "customer_notifications"
+
+    id = Column(String, primary_key=True, index=True)
+    order_id = Column(String, ForeignKey("orders.id"), nullable=False)
+    incident_id = Column(String, ForeignKey("incidents.id"), nullable=True)
+    message = Column(Text, nullable=False)
+    type = Column(String, default="info")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    is_read = Column(Boolean, default=False)
+
+    order = relationship("Order", back_populates="notifications")
+    incident = relationship("Incident", back_populates="notifications")
+
+
+class ServiceHealth(Base):
+    __tablename__ = "service_health"
+
+    id = Column(String, primary_key=True, index=True)
+    service_name = Column(String, unique=True, nullable=False, index=True)
+    status = Column(String, default="online")
+    response_time_ms = Column(Integer, default=100)
+    error_rate = Column(Float, default=0.0)
+    last_checked = Column(DateTime, default=datetime.utcnow)
+    metadata_ = Column("metadata", Text, default="{}")
+
+    @property
+    def metadata_dict(self):
+        try:
+            return json.loads(self.metadata_ or "{}")
+        except Exception:
+            return {}
+
+    @metadata_dict.setter
+    def metadata_dict(self, val):
+        self.metadata_ = json.dumps(val) if val else "{}"
+
+
+class RecoveryPolicy(Base):
+    __tablename__ = "recovery_policies"
+
+    id = Column(String, primary_key=True, index=True)
+    name = Column(String, nullable=False, unique=True)
+    failure_type = Column(String, nullable=False)
+    risk_level = Column(String, default="low")
+    auto_recover = Column(Boolean, default=True)
+    max_retries = Column(Integer, default=3)
+    retry_delay_seconds = Column(Integer, default=5)
+    backoff_multiplier = Column(Float, default=2.0)
+    confidence_threshold = Column(Float, default=0.80)
+    require_approval = Column(Boolean, default=False)
+    sla_threshold_minutes = Column(Integer, default=60)
+    enabled = Column(Boolean, default=True)
+    description = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class Feedback(Base):
+    __tablename__ = "feedback"
+
+    id = Column(String, primary_key=True, index=True)
+    incident_id = Column(String, ForeignKey("incidents.id"), nullable=False)
+    diagnosis_correct = Column(Boolean, nullable=True)
+    recovery_successful = Column(Boolean, nullable=True)
+    notes = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    incident = relationship("Incident", back_populates="feedback")
