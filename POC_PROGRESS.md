@@ -9,6 +9,13 @@
 - Recovery now checks approval/risk state, caps attempts, prevents repeat execution, reconciles payment before proceeding, checks warehouse event history before republishing, and verifies business outcome before resolving.
 - Duplicate transaction/idempotency identifiers block order creation and create a linked incident; repeated active failure injection is idempotent. Order/incident status APIs cannot bypass verified recovery, and the SLA scan records stalled or overdue incidents in the audit history.
 - Added API regression tests and project-specific run/demo documentation.
+- Added Vercel and Render deployment configuration, a Vercel API-base environment variable, exact-origin CORS configuration, and deployment instructions.
+
+## Deployment readiness
+
+- Vercel frontend and Render API/SQLite persistent-disk configuration are prepared in `frontend/vercel.json` and `render.yaml`.
+- The app is **not deployed yet**. It still needs the owner's Vercel/Render account setup, exact frontend origin, environment variables, and a persistent-disk plan.
+- Public unauthenticated demo only; use synthetic data. Persistent Render storage may be paid.
 
 ## Partially complete
 
