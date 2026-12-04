@@ -7,7 +7,11 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import Approval, Incident, Order, RecoveryAction, AuditRecord
-from app.recovery.orchestrator import RecoveryExecutionError, RecoveryOrchestrator
+from app.recovery.orchestrator import (
+    RecoveryExecutionError,
+    RecoveryOrchestrator,
+    ensure_investigation_task,
+)
 from app.utils.helpers import new_id, now
 from app.api.serializers import serialize_approval
 
@@ -122,8 +126,15 @@ def reject_action(
 
     inc = db.query(Incident).filter(Incident.id == ap.incident_id).first()
     if inc:
-        inc.status = "escalated"
-        inc.updated_at = now()
+        ensure_investigation_task(
+            db,
+            inc,
+            f"Approval rejected by {reviewer}: {notes}",
+            evidence={"approval_id": ap.id, "reviewer": reviewer, "reviewer_notes": notes},
+            missing_information="Resolve the reviewer's concern or gather additional business evidence.",
+            recommended_investigation="Review the proposed action and record evidence before re-evaluation.",
+            assigned_to=reviewer,
+        )
 
     audit = AuditRecord(
         id=new_id(),
@@ -156,19 +167,55 @@ def escalate_approval(approval_id: str, db: Session = Depends(get_db)):
 
     inc = db.query(Incident).filter(Incident.id == ap.incident_id).first()
     if inc:
-        inc.status = "escalated"
-        inc.updated_at = now()
+        ensure_investigation_task(
+            db,
+            inc,
+            "Approval requires further investigation before a safe decision can be made.",
+            evidence={"approval_id": ap.id, "approval_evidence": ap.evidence},
+            missing_information="Additional evidence is required to assess the proposed action.",
+            recommended_investigation="Review linked order events, policy constraints, and service observations.",
+        )
 
     audit = AuditRecord(
         id=new_id(),
         incident_id=ap.incident_id,
         order_id=ap.order_id,
-        action="approval_escalated",
+        action="approval_investigation_requested",
         actor="human",
         description=f"Approval {ap.id} escalated to senior operations.",
         created_at=now(),
     )
     db.add(audit)
+    db.commit()
+    db.refresh(ap)
+    return serialize_approval(ap, include_relations=True)
+
+
+@router.post("/{approval_id}/assign")
+def assign_approval(
+    approval_id: str,
+    body: Optional[ApprovalActionBody] = None,
+    db: Session = Depends(get_db),
+):
+    ap = db.query(Approval).filter(Approval.id == approval_id).first()
+    if not ap:
+        raise HTTPException(status_code=404, detail="Approval not found")
+    if ap.status != "pending":
+        raise HTTPException(status_code=409, detail=f"Approval has already been reviewed (status: {ap.status}).")
+    reviewer = body.reviewer.strip() if body and body.reviewer else ""
+    if not reviewer:
+        raise HTTPException(status_code=422, detail="A reviewer name is required.")
+    ap.reviewer = reviewer
+    db.add(AuditRecord(
+        id=new_id(),
+        incident_id=ap.incident_id,
+        order_id=ap.order_id,
+        action="approval_assigned",
+        actor="human",
+        description=f"Approval assigned to {reviewer}.",
+        created_at=now(),
+        metadata_=json.dumps({"approval_id": ap.id, "reviewer": reviewer}),
+    ))
     db.commit()
     db.refresh(ap)
     return serialize_approval(ap, include_relations=True)

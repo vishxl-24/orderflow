@@ -113,7 +113,7 @@ class IncidentOut(MetaBase):
     status: str
     root_cause: str
     evidence: Dict[str, Any] = {}
-    ai_confidence: float
+    ai_confidence: Optional[float] = None
     recommended_action: str
     recovery_policy: str
     created_at: datetime
@@ -153,7 +153,7 @@ class RecoveryActionOut(MetaBase):
 
 
 class RecoveryEvaluateResult(MetaBase):
-    decision: str  # auto_recover | conditional | requires_approval | escalate
+    decision: str  # auto_recover | conditional | requires_approval | investigation_required
     reason: str
     action_type: str
     risk_level: str
@@ -173,6 +173,9 @@ class RecoveryVerifyResult(MetaBase):
     message: str
     incident_status: str
     order_status: str
+    status: Literal["VERIFIED", "FAILED", "PENDING", "ESCALATED", "UNKNOWN"] = "UNKNOWN"
+    evidence: Dict[str, Any] = Field(default_factory=dict)
+    verified_at: Optional[datetime] = None
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +201,15 @@ class ApprovalOut(MetaBase):
 class ApprovalReview(MetaBase):
     reviewer: str = "ops_team"
     notes: str = ""
+
+
+class InvestigationAssignment(MetaBase):
+    assigned_to: str = Field(min_length=1, max_length=120)
+
+
+class InvestigationCompletion(MetaBase):
+    findings: str = Field(min_length=1, max_length=4000)
+    reopen_for_evaluation: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +356,45 @@ class InjectFailureRequest(MetaBase):
     http_status: Optional[int] = None
     description: str = ""
     retry_after_seconds: int = Field(default=10, ge=0, le=300)
+    scenario_evidence: Dict[str, Any] = Field(default_factory=dict)
+
+
+class BroadbandScenarioRunRequest(MetaBase):
+    scenario_id: Literal[
+        "payment-timeout",
+        "router-out-of-stock",
+        "duplicate-order",
+        "provisioning-failure",
+        "missing-dispatch-event",
+        "address-serviceability",
+    ]
+    payment_ledger_result: Literal["captured", "not_found", "unknown"] = "captured"
+    alternate_warehouse_result: Literal["available", "unavailable", "unknown"] = "available"
+    provisioning_result: Literal["active", "inactive", "unknown"] = "active"
+    dispatch_result: Literal["processed", "not_processed", "unknown"] = "processed"
+
+
+class BusinessOutcomeObservation(MetaBase):
+    outcome: Literal[
+        "payment_confirmed",
+        "payment_unknown",
+        "payment_not_found",
+        "inventory_reserved",
+        "inventory_unavailable",
+        "warehouse_event_processed",
+        "warehouse_event_missing",
+        "rate_limit_retry_succeeded",
+        "rate_limit_retry_failed",
+    ]
+    delay_seconds: Optional[int] = Field(default=None, ge=0, le=300)
+
+
+class DemoRunRequest(MetaBase):
+    payment_outcome: Literal[
+        "payment_confirmed",
+        "payment_unknown",
+        "payment_not_found",
+    ] = "payment_unknown"
 
 
 class DemoOrderCreate(MetaBase):

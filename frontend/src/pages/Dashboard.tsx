@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  Package, ArrowRight, AlertTriangle, CheckCircle, Clock, TrendingUp,
+  Package, AlertTriangle, CheckCircle, Clock, TrendingUp,
   RefreshCw, Play, ExternalLink,
 } from 'lucide-react';
 import {
@@ -17,7 +17,7 @@ import type {
   DashboardMetrics, OrderHealthData, FailureDistribution,
   RecoveryAnalytics, Incident, ServiceHealth, DemoState,
 } from '../types';
-import { getStatusColor, getSeverityColor, getFailureTypeLabel, timeAgo } from '../utils';
+import { formatDate, getStatusColor, getSeverityColor, getFailureTypeLabel, timeAgo } from '../utils';
 
 const PIE_COLORS = {
   healthy: '#0d9488',
@@ -42,6 +42,9 @@ export default function Dashboard() {
   const [demoOpen, setDemoOpen] = useState(false);
   const [demoState, setDemoState] = useState<DemoState | null>(null);
   const [demoRunning, setDemoRunning] = useState(false);
+  const [demoPaymentOutcome, setDemoPaymentOutcome] = useState<
+    'payment_confirmed' | 'payment_unknown' | 'payment_not_found'
+  >('payment_unknown');
 
   const loadAll = useCallback(async () => {
     try {
@@ -88,15 +91,33 @@ export default function Dashboard() {
     return () => clearInterval(poll);
   }, [demoRunning]);
 
-  const handleRunDemo = async () => {
+  const handleOpenDemo = () => {
     setDemoOpen(true);
+    if (demoState?.status === 'completed' || demoState?.status === 'failed') {
+      setDemoState(null);
+    }
+  };
+
+  const handleRunDemo = async () => {
     setDemoRunning(true);
     try {
-      const state = await simulationApi.runDemo();
+      const state = await simulationApi.runDemo(demoPaymentOutcome);
       setDemoState(state);
     } catch {
       show('Failed to start demo', 'error');
       setDemoRunning(false);
+    }
+  };
+
+  const handleResetDemo = async () => {
+    try {
+      await simulationApi.resetDemo();
+      setDemoState(null);
+      setDemoPaymentOutcome('payment_unknown');
+      setDemoRunning(false);
+      await loadAll();
+    } catch {
+      show('Unable to reset the demo display while a run is active', 'error');
     }
   };
 
@@ -124,7 +145,7 @@ export default function Dashboard() {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-xl font-bold text-slate-800">Executive Dashboard</h1>
-          <p className="text-sm text-slate-500 mt-0.5">Real-time order intelligence & recovery monitoring</p>
+          <p className="text-sm text-slate-500 mt-0.5">Persisted synthetic order workflows · no live provider integrations</p>
         </div>
         <div className="flex gap-3">
           <Button variant="outline" size="sm" icon={<RefreshCw className="w-3.5 h-3.5" />} onClick={loadAll}>
@@ -132,12 +153,12 @@ export default function Dashboard() {
           </Button>
           <Button
             size="lg"
-            onClick={handleRunDemo}
+            onClick={handleOpenDemo}
             loading={demoRunning}
             icon={<Play className="w-4 h-4" />}
             className="bg-gradient-to-r from-purple-600 to-purple-700 shadow-md"
           >
-            🎯 Run Sentinel Demo
+            🎯 Guided Demo
           </Button>
         </div>
       </div>
@@ -146,26 +167,38 @@ export default function Dashboard() {
 
       {/* KPI Row */}
       {loading ? (
-        <div className="grid grid-cols-6 gap-4">
-          {Array.from({ length: 6 }).map((_, i) => (
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-4">
+          {Array.from({ length: 13 }).map((_, i) => (
             <div key={i} className="h-24 bg-slate-100 animate-pulse rounded-xl" />
           ))}
         </div>
-      ) : (
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
-          <StatCard title="Total Orders" value={metrics?.total_orders ?? 0} icon={<Package className="w-4 h-4" />} color="purple" />
-          <StatCard title="Processing" value={metrics?.orders_processing ?? 0} icon={<ArrowRight className="w-4 h-4" />} color="blue" />
-          <StatCard title="Active Incidents" value={metrics?.active_incidents ?? 0} icon={<AlertTriangle className="w-4 h-4" />} color="red" />
-          <StatCard title="Auto Recovered" value={metrics?.auto_recovered ?? 0} icon={<CheckCircle className="w-4 h-4" />} color="teal" />
-          <StatCard title="Pending Approval" value={metrics?.pending_approval ?? 0} icon={<Clock className="w-4 h-4" />} color="amber" />
+      ) : metrics ? (
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-4">
+          <StatCard title="Total Orders" value={metrics.total_orders} icon={<Package className="w-4 h-4" />} color="purple" />
+          <StatCard title="Incidents (Active / Total)" value={`${metrics.active_incidents} / ${metrics.total_incidents ?? metrics.active_incidents}`} icon={<AlertTriangle className="w-4 h-4" />} color="red" />
+          <StatCard title="Auto Recovered" value={metrics.auto_recovered} icon={<CheckCircle className="w-4 h-4" />} color="teal" />
+          <StatCard title="Autonomous Recovery" value={metrics.autonomous_recovery_percentage == null ? '—' : `${metrics.autonomous_recovery_percentage}%`} icon={<TrendingUp className="w-4 h-4" />} color="teal" />
+          <StatCard title="Pending Approval" value={metrics.pending_approval} icon={<Clock className="w-4 h-4" />} color="amber" />
+          <StatCard title="Human Intervention Cases" value={metrics.human_intervention_cases ?? 0} icon={<Clock className="w-4 h-4" />} color="amber" />
+          <StatCard title="Recovery Failures" value={metrics.recovery_failures ?? 0} icon={<AlertTriangle className="w-4 h-4" />} color="red" />
+          <StatCard title="Pending Verification" value={metrics.pending_verification ?? 0} icon={<AlertTriangle className="w-4 h-4" />} color="amber" />
           <StatCard
-            title="Recovery Rate"
-            value={`${Math.round((metrics?.recovery_success_rate ?? 0) * 100)}%`}
+            title="Avg Detection Time"
+            value={metrics.average_detection_time_seconds == null ? '—' : `${metrics.average_detection_time_seconds}s`}
             icon={<TrendingUp className="w-4 h-4" />}
-            color="teal"
+            color="blue"
           />
+          <StatCard
+            title="Avg Recovery Time"
+            value={metrics.average_recovery_duration_seconds == null ? '—' : `${metrics.average_recovery_duration_seconds}s`}
+            icon={<TrendingUp className="w-4 h-4" />}
+            color="purple"
+          />
+          <StatCard title="SLA Breaches" value={metrics.sla_breaches} icon={<Clock className="w-4 h-4" />} color="red" />
+          <StatCard title="Duplicate Charges Prevented" value={metrics.duplicate_charges_prevented} icon={<CheckCircle className="w-4 h-4" />} color="teal" />
+          <StatCard title="Customer Notifications" value={metrics.customer_notifications ?? 0} icon={<CheckCircle className="w-4 h-4" />} color="blue" />
         </div>
-      )}
+      ) : null}
 
       {/* Row 2: 3 columns */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -345,11 +378,28 @@ export default function Dashboard() {
       </div>
 
       {/* Demo Modal */}
-      <Modal open={demoOpen} onClose={() => { setDemoOpen(false); setDemoState(null); }} title="🎯 Sentinel Demo" size="lg">
+      <Modal open={demoOpen} onClose={() => setDemoOpen(false)} title="Guided payment-timeout demo" size="lg">
         {!demoState ? (
-          <div className="flex flex-col items-center py-8 gap-3">
-            <Spinner className="w-8 h-8 text-purple-500" />
-            <p className="text-sm text-slate-500">Starting demo scenario...</p>
+          <div className="space-y-4">
+            <p className="text-sm text-slate-600">
+              This demo uses persisted synthetic order, incident, policy, recovery, verification, and audit workflows. No live payment provider is connected.
+            </p>
+            <label className="block text-sm font-medium text-slate-700">
+              Simulated provider-ledger observation
+              <select
+                aria-label="Demo payment outcome"
+                className="mt-1 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                value={demoPaymentOutcome}
+                onChange={(event) => setDemoPaymentOutcome(event.target.value as typeof demoPaymentOutcome)}
+              >
+                <option value="payment_unknown">Unknown — safely hold and escalate (default)</option>
+                <option value="payment_confirmed">Confirmed — reconcile without a second charge</option>
+                <option value="payment_not_found">Not found — do not retry blindly</option>
+              </select>
+            </label>
+            <Button onClick={() => void handleRunDemo()} disabled={demoRunning}>
+              {demoRunning ? 'Starting…' : 'Start demo'}
+            </Button>
           </div>
         ) : (
           <div className="space-y-4">
@@ -384,38 +434,60 @@ export default function Dashboard() {
                       <span className="text-xs font-semibold text-slate-700">Step {step.step}: {step.title}</span>
                     </div>
                     <p className="text-xs text-slate-500 mt-0.5">{step.description}</p>
+                    {step.timestamp && <p className="mt-1 text-[10px] text-slate-400">{formatDate(step.timestamp)}</p>}
+                    {step.data && Object.keys(step.data).length > 0 && (
+                      <pre className="mt-2 max-h-32 overflow-auto rounded bg-white/80 p-2 text-[10px] text-slate-600">{JSON.stringify(step.data, null, 2)}</pre>
+                    )}
                   </div>
                 </div>
               ))}
             </div>
 
+            {demoState.error && <Alert type="error">{demoState.error}</Alert>}
             {demoState.status === 'completed' && (
-              <div className="mt-4 p-4 bg-teal-50 border border-teal-200 rounded-xl">
-                <h4 className="text-sm font-semibold text-teal-800 mb-3">✅ Demo Complete — Summary</h4>
-                <div className="space-y-1.5">
-                  {[
-                    'Failure detected',
-                    'Root cause identified',
-                    'Recovery action taken',
-                    'Human intervention: No',
-                    'Outcome verified',
-                  ].map(item => (
-                    <div key={item} className="flex items-center gap-2 text-xs text-teal-700">
-                      <CheckCircle className="w-3.5 h-3.5 flex-shrink-0" />
-                      <span>{item}</span>
+              <div className={`rounded-xl border p-4 ${
+                demoState.final_result === 'VERIFIED'
+                  ? 'border-teal-200 bg-teal-50'
+                  : demoState.final_result === 'UNKNOWN' || demoState.final_result === 'ESCALATED'
+                    ? 'border-amber-200 bg-amber-50'
+                    : 'border-red-200 bg-red-50'
+              }`}>
+                <h4 className="text-sm font-semibold text-slate-800">
+                  Final business result: {demoState.final_result || 'UNKNOWN'}
+                </h4>
+                <p className="mt-1 text-xs text-slate-600">
+                  Order {String(demoState.result?.order_number || demoState.order_id || '—')} ·
+                  Incident {String(demoState.result?.incident_number || demoState.incident_id || '—')} ·
+                  Audit {String(demoState.result?.audit_id || '—')}
+                </p>
+                <p className="mt-1 text-xs text-slate-600">Completed: {formatDate(demoState.completed_at)}</p>
+                {demoState.result && (
+                  <div className="mt-3 grid gap-3 md:grid-cols-2">
+                    <div>
+                      <p className="mb-1 text-xs font-semibold text-slate-700">Before recovery</p>
+                      <pre className="max-h-48 overflow-auto rounded-lg bg-white/80 p-2 text-[10px] text-slate-600">{JSON.stringify(demoState.result.before_order_state ?? null, null, 2)}</pre>
                     </div>
-                  ))}
-                </div>
-                <div className="mt-3 flex gap-2">
+                    <div>
+                      <p className="mb-1 text-xs font-semibold text-slate-700">After verification</p>
+                      <pre className="max-h-48 overflow-auto rounded-lg bg-white/80 p-2 text-[10px] text-slate-600">{JSON.stringify(demoState.result.after_order_state ?? null, null, 2)}</pre>
+                    </div>
+                  </div>
+                )}
+                <div className="mt-3 flex flex-wrap gap-2">
                   {demoState.incident_id && (
-                    <Button size="sm" variant="success" onClick={() => { setDemoOpen(false); navigate('/incidents'); }}>
-                      View Incident
+                    <Button onClick={() => { setDemoOpen(false); navigate(`/diagnosis/${demoState.incident_id}`); }}>
+                      Open incident
                     </Button>
                   )}
-                  <Button size="sm" variant="outline" onClick={() => { setDemoOpen(false); setDemoState(null); }}>
-                    Close
-                  </Button>
+                  <Button variant="outline" onClick={() => void handleResetDemo()}>Reset display</Button>
+                  <Button variant="outline" onClick={() => setDemoOpen(false)}>Close</Button>
                 </div>
+              </div>
+            )}
+            {demoState.status === 'failed' && (
+              <div className="flex gap-2">
+                <Button variant="outline" onClick={() => void handleResetDemo()}>Reset display</Button>
+                <Button variant="outline" onClick={() => setDemoOpen(false)}>Close</Button>
               </div>
             )}
           </div>

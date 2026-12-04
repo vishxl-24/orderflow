@@ -1,15 +1,16 @@
 # OrderFlow Sentinel
 
-OrderFlow Sentinel is a local proof of concept for detecting, diagnosing, and safely resolving simulated order and API failures. It follows **INGEST → DETECT → DIAGNOSE → RESOLVE → VERIFY → LEARN** using deterministic rules; an optional Gemini key can enrich diagnosis wording, but is not required.
+OrderFlow Sentinel is a proof of concept for detecting, diagnosing, and safely resolving order and API failures. It follows **INGEST → DETECT → DIAGNOSE → RESOLVE → VERIFY → LEARN**.
 
-## Requirements
+The application uses a React/TypeScript frontend and a FastAPI/SQLAlchemy backend with SQLite by default. Diagnosis and recovery decisions use deterministic rules. Gemini is optional and may enrich diagnosis wording; it does not authorize recovery.
 
-- Python 3.10+
-- Node.js and npm
+> **Demo only:** orders, provider responses, retries, reservations, and event publishing are simulated. Do not enter real customer or payment data. There are no production service integrations or user authentication.
 
 ## Run locally
 
-In PowerShell, start the API:
+Requirements: Python 3.10+, Node.js, and npm.
+
+Start the backend in one PowerShell terminal:
 
 ```powershell
 cd backend
@@ -19,9 +20,7 @@ python -m pip install -r requirements.txt
 python run.py
 ```
 
-The API listens on `http://localhost:8000`; interactive API documentation is at `http://localhost:8000/docs`. On first startup, it creates `backend/orderflow_sentinel.db` and seeds sample orders, incidents, service health, and recovery policies.
-
-In a second terminal, start the web app:
+Start the frontend in another terminal:
 
 ```powershell
 cd frontend
@@ -29,75 +28,72 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`. Vite proxies `/api` requests to the local API. No API key is needed for the demo. To enable optional Gemini explanation text, configure `GEMINI_API_KEY` in `backend/.env`; rule-based diagnosis remains the source of recovery decisions.
+Open the Vite URL shown in the frontend terminal, normally `http://localhost:5173`. The API listens on `http://localhost:8000`; its interactive documentation is at `http://localhost:8000/docs`.
 
-## Recommended demo
+The backend creates `backend/orderflow_sentinel.db` and seeds sample data on first startup. Optional Gemini diagnosis wording enrichment reads `GEMINI_API_KEY` from `backend/.env`. Copy `backend/.env.example` to `backend/.env` and set the key locally; `.env` is ignored by Git. Without a key or when Gemini is unavailable, diagnosis continues using the deterministic rule engine. Gemini only rewrites the explanation: diagnosis fields, recovery policy, and authorization remain rule-based.
 
-1. Open **Failure Lab** and create a demo order (already positioned at Payment).
-2. Select **Payment Timeout (HTTP 504)** and inject it.
-3. Review the deterministic diagnosis and linked evidence.
-4. In **Resolution Center**, evaluate the policy, execute the safe payment-ledger reconciliation, and verify the business outcome. A payment retry is never attempted.
-5. Inspect the resolved order and audit events.
+## Demo workflow
 
-For the guided walkthrough, select **Run Sentinel Demo** on the dashboard. Other useful scenarios in Failure Lab include inventory 503, missing warehouse event, invalid address, duplicate order, rate limiting, and the overdue/stalled-order scan. To exercise duplicate transaction detection, create an order with a transaction identifier in the simulator, then submit that same identifier again; the duplicate is blocked and linked to an incident.
+1. In the Dashboard, open **Guided Demo** and select a payment-ledger observation. **Unknown** is the safe default; choose **Confirmed** only to demonstrate verified recovery.
+2. Start the demo. It creates a persisted order, injects a payment timeout through Failure Lab, diagnoses the incident, evaluates policy, records the selected synthetic ledger observation, executes the permitted recovery, verifies the business state, and writes an audit record.
+3. Follow the live steps, IDs, timestamps, evidence, and before/after order snapshots. The final result is independently shown as `VERIFIED`, `UNKNOWN`, `FAILED`, or `ESCALATED`.
+4. Choose **Reset display** to run again. Reset only clears the guided-demo display state; it does not delete the persisted order or audit history.
+5. To explore other cases, use **Failure Lab** to select an eligible order and scenario, review its context, advance the order through normal processing if needed, and explicitly inject the failure. Injection automatically persists diagnosis and evaluates policy; eligible recovery actions run through the backend workflow.
+6. When the simulator requires business/provider evidence, record the applicable synthetic observation. The backend then continues eligible execution and verification. An executor/API success or an incident status of `resolved` alone is not proof of recovery.
+7. If policy requires a person or evidence is inconclusive, use **Investigation Queue** to assign and investigate the case. Record findings before re-evaluating policy; investigation does not authorize an unsafe action.
+8. Review the order event timeline, before/after recovery evidence, and audit history.
 
-## Tests and checks
+The available Failure Lab scenarios cover payment timeout (504), inventory unavailable (503), missing warehouse event, SLA breach, invalid address (422), rate limit (429), duplicate order, stalled order, and unknown API failure. The overdue/stalled scan is operator-triggered.
+
+## Safety behavior
+
+- Payment timeouts are reconciled before any retry; the demo must not blindly charge again.
+- Inventory retries are bounded. Recovery should only be reported when reservation evidence exists.
+- Warehouse history is checked before event republishing.
+- Customer address data is not automatically changed.
+- Duplicate transaction identifiers are blocked from creating a second order.
+- Duplicate-order incidents are resolved automatically only after persisted evidence confirms that the original order is still the sole order for its transaction identifier.
+- SLA scans automatically evaluate safe recovery eligibility. A stage advances only when persisted event history and service-health evidence permit one normal transition; otherwise an investigation task records why it was not safe.
+- SLA, unknown, and ambiguous outcomes are escalated or left on hold rather than marked recovered.
+- Approval, investigation, recovery, and verification decisions are written to the audit trail.
+- Provider observations entered for demos are explicitly marked as synthetic operator-recorded evidence; they are not responses from a live provider.
+
+## Known limitations
+
+- Provider calls, payment reconciliation, inventory retries/reservations, and event publishing are simulated.
+- The guided demo and resolution actions use simulated integrations. A `VERIFIED` result means the explicitly recorded synthetic evidence met the configured business condition; it does not attest to an external provider.
+- Automatic recovery coverage is limited to existing simulator actions. The project does not yet implement alternate-warehouse inventory routing, broadband serviceability normalization, or a persisted external network-activation workflow. No 95–97% recovery rate is claimed.
+- SLA scanning is manual; no background scheduler is configured.
+- The application has no login or role-based access control.
+
+## Checks
+
+Backend tests:
 
 ```powershell
 cd backend
 python -m unittest discover -s tests -v
 ```
 
+Frontend production build:
+
 ```powershell
 cd frontend
 npm run build
-npm run lint
 ```
 
-## Deploy a public demo (Vercel + Render)
+## Main API routes
 
-This proof of concept has no authentication. Deploy it only as a public demo with synthetic data; do not enter real customer or order information. The API allows order creation, failure injection, recovery, and approval actions to unauthenticated callers. CORS only restricts browser origins and is not access control.
+- `GET /api/orders` and `GET /api/orders/{id}/timeline`
+- `GET /api/incidents` and `POST /api/incidents/{id}/diagnose`
+- `GET /api/simulation/scenarios`
+- `POST /api/simulation/inject-failure`
+- `POST /api/simulation/incidents/{id}/business-outcome`
+- `POST /api/simulation/detect-sla`
+- `POST /api/simulation/run-demo` and `GET /api/simulation/demo-status`
+- `POST /api/recovery/evaluate/{id}`, `/execute/{id}`, and `/verify/{id}`
+- `GET /api/investigations` and `POST /api/investigations/{task_id}/assign`, `/start`, and `/complete`
+- `GET /api/audit`
+- `GET /api/dashboard/metrics`
 
-The backend needs a persistent disk to retain its SQLite database across restarts. The included Render blueprint requests a 1 GB disk on a disk-capable Starter service; review Render's current pricing before creating it. SQLite here is intended for a single-instance demo, not production traffic.
-
-### 1. Deploy the API on Render
-
-1. Sign in to Render and create a Blueprint from this GitHub repository (`vishxl-24/orderflow`); Render reads [render.yaml](./render.yaml).
-2. Review the service and persistent disk plan/cost. The service root is `backend`; the build installs `backend/requirements.txt`, and the start command binds Uvicorn to Render's `$PORT`.
-3. If the Vercel origin is not known yet, use `http://localhost:5173` for the initial `FRONTEND_ORIGINS` value. Replace it with the exact deployed Vercel origin (for example `https://orderflow-demo.vercel.app`, no trailing slash) after the frontend is created.
-4. Wait for the Render service to become healthy. Record its origin, such as `https://orderflow-api.onrender.com`; check `https://<render-service>.onrender.com/health`.
-5. Render sets `DATABASE_URL=sqlite:////var/data/orderflow_sentinel.db` and mounts the persistent disk at `/var/data`. Do not replace this with an ephemeral filesystem path if data must survive restarts.
-
-### 2. Deploy the frontend on Vercel
-
-1. Import `vishxl-24/orderflow` in Vercel and set the project **Root Directory** to `frontend`.
-2. Use build command `npm run build` and output directory `dist`. [frontend/vercel.json](./frontend/vercel.json) provides the SPA fallback for BrowserRouter routes.
-3. Add the build-time environment variable `VITE_API_BASE_URL` with value `https://<render-service>.onrender.com/api` (replace the hostname with the Render service origin). Apply it to the Production environment and to Preview only if you configure matching preview origins on Render.
-4. Deploy and note the exact Vercel production origin. Add that origin to Render's `FRONTEND_ORIGINS` (comma-separated if multiple trusted origins), then redeploy/restart the API.
-5. Redeploy the frontend after changing `VITE_API_BASE_URL`; Vite embeds `VITE_*` values in browser assets. Never store API keys or secrets in Vercel `VITE_*` variables.
-
-### 3. Verify the deployment
-
-- Open `https://<render-service>.onrender.com/health` and confirm it returns a healthy response.
-- Open the Vercel site, refresh a deep route such as `/incidents`, and confirm it loads.
-- Check the browser Network panel for successful calls to the Render `/api` endpoints and no CORS errors.
-- Run the recommended payment 504 demo: create a demo order, inject the timeout, diagnose, evaluate, execute reconciliation, verify, then inspect the incident and audit history.
-- Restart/redeploy the Render service and confirm an order remains in the SQLite database. Keep the disk attached; do not remove it during rollback.
-
-### Environment variable reference
-
-| Service | Variable | Value |
-| --- | --- | --- |
-| Render API | `DATABASE_URL` | `sqlite:////var/data/orderflow_sentinel.db` (provided by the blueprint) |
-| Render API | `FRONTEND_ORIGINS` | Exact Vercel origin, e.g. `https://orderflow-demo.vercel.app` |
-| Render API | `GEMINI_API_KEY` | Optional backend-only secret; omit for the rule-based demo |
-| Vercel frontend | `VITE_API_BASE_URL` | `https://<render-service>.onrender.com/api` |
-
-For local development, `DATABASE_URL` defaults to `sqlite:///./orderflow_sentinel.db`; the frontend's `VITE_API_BASE_URL` is unset and Vite keeps proxying `/api` to localhost. Local examples are in [backend/.env.example](./backend/.env.example).
-
-## Scope and limitations
-
-- All services, provider ledgers, retries, and event republishing are simulated; no real orders or payments are processed.
-- SLA detection is an operator-triggered scan, not a continuously running scheduler.
-- Diagnosis uses deterministic local rules. Gemini is optional wording enrichment and cannot authorize recovery.
-- The POC does not include production authentication, role-based approval permissions, or external provider integrations. Public deployments are demos only and must not receive real customer data.
+See `/docs` for request and response schemas.

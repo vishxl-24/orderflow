@@ -4,6 +4,7 @@ import {
   LayoutDashboard, ShoppingCart, FlaskConical, Package,
   AlertTriangle, Brain, Wrench, CheckSquare, BookOpen,
   Settings, Shield, ChevronRight,
+  ClipboardList,
 } from 'lucide-react';
 
 const navItems = [
@@ -15,6 +16,7 @@ const navItems = [
   { path: '/diagnosis', label: 'AI Diagnosis', icon: Brain },
   { path: '/resolution', label: 'Resolution Center', icon: Wrench },
   { path: '/approvals', label: 'Approvals', icon: CheckSquare },
+  { path: '/investigations', label: 'Investigations', icon: ClipboardList },
   { path: '/audit', label: 'Audit & Learning', icon: BookOpen },
   { path: '/policies', label: 'Policies', icon: Settings },
 ];
@@ -22,9 +24,10 @@ const navItems = [
 interface SidebarProps {
   pendingApprovals?: number;
   activeIncidents?: number;
+  openInvestigations?: number;
 }
 
-export function Sidebar({ pendingApprovals = 0, activeIncidents = 0 }: SidebarProps) {
+export function Sidebar({ pendingApprovals = 0, activeIncidents = 0, openInvestigations = 0 }: SidebarProps) {
   const location = useLocation();
 
   return (
@@ -54,7 +57,8 @@ export function Sidebar({ pendingApprovals = 0, activeIncidents = 0 }: SidebarPr
             const isActive = location.pathname === item.path ||
               (item.path !== '/' && location.pathname.startsWith(item.path));
             const badge = item.path === '/approvals' ? pendingApprovals :
-              item.path === '/incidents' ? activeIncidents : 0;
+              item.path === '/incidents' ? activeIncidents :
+              item.path === '/investigations' ? openInvestigations : 0;
 
             return (
               <NavLink
@@ -103,12 +107,13 @@ interface LayoutProps {
   children: React.ReactNode;
   pendingApprovals?: number;
   activeIncidents?: number;
+  openInvestigations?: number;
 }
 
-export function Layout({ children, pendingApprovals, activeIncidents }: LayoutProps) {
+export function Layout({ children, pendingApprovals, activeIncidents, openInvestigations }: LayoutProps) {
   return (
     <div className="min-h-screen bg-slate-50">
-      <Sidebar pendingApprovals={pendingApprovals} activeIncidents={activeIncidents} />
+      <Sidebar pendingApprovals={pendingApprovals} activeIncidents={activeIncidents} openInvestigations={openInvestigations} />
       <main className="ml-56 min-h-screen">
         {children}
       </main>

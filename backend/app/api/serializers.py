@@ -50,6 +50,52 @@ def serialize_event(e) -> Dict[str, Any]:
 
 
 def serialize_incident(inc, include_order: bool = False) -> Dict[str, Any]:
+    actions = sorted(
+        getattr(inc, "recovery_actions", []) or [],
+        key=lambda item: item.created_at or "",
+        reverse=True,
+    )
+    approvals = sorted(
+        getattr(inc, "approvals", []) or [],
+        key=lambda item: item.created_at or "",
+        reverse=True,
+    )
+    investigations = sorted(
+        getattr(inc, "investigation_tasks", []) or [],
+        key=lambda item: item.created_at or "",
+        reverse=True,
+    )
+    latest_action = actions[0] if actions else None
+    latest_approval = approvals[0] if approvals else None
+    active_investigation = next(
+        (task for task in investigations if task.status in ("open", "in_progress")),
+        None,
+    )
+    verification = (
+        _parse_json(latest_action.metadata_).get("verification", {})
+        if latest_action else {}
+    )
+    if inc.status == "resolved":
+        next_action = "none — independently verified"
+    elif latest_approval and latest_approval.status == "pending":
+        next_action = "review approval"
+    elif active_investigation:
+        next_action = "complete investigation"
+    elif inc.status in ("investigation_required", "recovery_failed", "escalated"):
+        next_action = "open investigation"
+    elif inc.status == "recovering":
+        next_action = "record evidence and verify"
+    else:
+        next_action = "diagnose and evaluate policy"
+    recovery_mode = (
+        "human approval"
+        if latest_approval and latest_approval.status == "pending"
+        else "investigation"
+        if active_investigation or inc.status in ("investigation_required", "recovery_failed", "escalated")
+        else "automatic"
+        if latest_action and latest_action.automatic
+        else "not evaluated"
+    )
     data = {
         "id": inc.id,
         "incident_number": inc.incident_number,
@@ -71,6 +117,16 @@ def serialize_incident(inc, include_order: bool = False) -> Dict[str, Any]:
         "http_status_code": inc.http_status_code,
         "error_message": inc.error_message,
         "is_demo": inc.is_demo,
+        "recovery_mode": recovery_mode,
+        "assigned_reviewer": latest_approval.reviewer if latest_approval else None,
+        "escalation_reason": (
+            active_investigation.reason
+            if active_investigation
+            else latest_action.error if latest_action and latest_action.error
+            else ""
+        ),
+        "next_action": next_action,
+        "recovery_result": verification.get("status", latest_action.status if latest_action else None),
     }
     if include_order and getattr(inc, "order", None) is not None:
         data["order"] = serialize_order(inc.order)
@@ -119,6 +175,49 @@ def serialize_approval(ap, include_relations: bool = False) -> Dict[str, Any]:
         data["incident"] = serialize_incident(ap.incident)
         if getattr(ap.incident, "order", None) is not None:
             data["order"] = serialize_order(ap.incident.order)
+        if getattr(ap, "recovery_action", None) is not None:
+            data["recovery_action"] = serialize_recovery_action(ap.recovery_action)
+        active_task = next(
+            (
+                task for task in sorted(
+                    getattr(ap.incident, "investigation_tasks", []) or [],
+                    key=lambda item: item.created_at or "",
+                    reverse=True,
+                )
+                if task.status in ("open", "in_progress")
+            ),
+            None,
+        )
+        if active_task:
+            data["investigation_task"] = {
+                "id": active_task.id,
+                "status": active_task.status,
+                "assigned_to": active_task.assigned_to,
+                "reason": active_task.reason,
+            }
+    return data
+
+
+def serialize_investigation(task, include_relations: bool = False) -> Dict[str, Any]:
+    data = {
+        "id": task.id,
+        "incident_id": task.incident_id,
+        "order_id": task.order_id,
+        "reason": task.reason,
+        "evidence": _parse_json(task.evidence_),
+        "missing_information": task.missing_information,
+        "recommended_investigation": task.recommended_investigation,
+        "assigned_to": task.assigned_to,
+        "status": task.status,
+        "findings": task.findings,
+        "created_at": task.created_at.isoformat() if task.created_at else None,
+        "updated_at": task.updated_at.isoformat() if task.updated_at else None,
+        "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+    }
+    if include_relations and getattr(task, "incident", None) is not None:
+        data["incident"] = serialize_incident(task.incident, include_order=True)
+        if task.incident.order is not None:
+            data["order"] = serialize_order(task.incident.order)
     return data
 
 

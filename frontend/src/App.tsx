@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import { Layout } from './components/layout/Sidebar';
-import { approvalsApi, incidentsApi } from './services/api';
+import { approvalsApi, incidentsApi, investigationsApi } from './services/api';
 
 // Lazy-loaded pages
 const Dashboard = React.lazy(() => import('./pages/Dashboard'));
 const OperationsPage = React.lazy(() => import('./pages/Operations'));
+const FailureLab = React.lazy(() => import('./pages/FailureLab'));
 
 function AppLoader() {
   return (
@@ -21,11 +22,13 @@ function AppLoader() {
 export default function App() {
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const [activeIncidents, setActiveIncidents] = useState(0);
+  const [openInvestigations, setOpenInvestigations] = useState(0);
 
   useEffect(() => {
     const refresh = () => {
       approvalsApi.list().then(a => setPendingApprovals(a.filter(x => x.status === 'pending').length)).catch(() => {});
-      incidentsApi.list({ status: 'open' }).then(i => setActiveIncidents(i.length)).catch(() => {});
+      incidentsApi.list().then(i => setActiveIncidents(i.filter(x => x.status !== 'resolved').length)).catch(() => {});
+      investigationsApi.list('all').then(tasks => setOpenInvestigations(tasks.filter(task => task.status !== 'completed').length)).catch(() => {});
     };
     refresh();
     const id = setInterval(refresh, 15000);
@@ -34,12 +37,12 @@ export default function App() {
 
   return (
     <BrowserRouter>
-      <Layout pendingApprovals={pendingApprovals} activeIncidents={activeIncidents}>
+      <Layout pendingApprovals={pendingApprovals} activeIncidents={activeIncidents} openInvestigations={openInvestigations}>
         <React.Suspense fallback={<AppLoader />}>
           <Routes>
             <Route path="/" element={<Dashboard />} />
             <Route path="/simulator" element={<OperationsPage view="simulator" />} />
-            <Route path="/failure-lab" element={<OperationsPage view="failure-lab" />} />
+            <Route path="/failure-lab" element={<FailureLab />} />
             <Route path="/orders" element={<OperationsPage view="orders" />} />
             <Route path="/incidents" element={<OperationsPage view="incidents" />} />
             <Route path="/diagnosis" element={<OperationsPage view="diagnosis" />} />
@@ -47,6 +50,7 @@ export default function App() {
             <Route path="/resolution" element={<OperationsPage view="resolution" />} />
             <Route path="/resolution/:incidentId" element={<OperationsPage view="resolution" />} />
             <Route path="/approvals" element={<OperationsPage view="approvals" />} />
+            <Route path="/investigations" element={<OperationsPage view="investigations" />} />
             <Route path="/audit" element={<OperationsPage view="audit" />} />
             <Route path="/policies" element={<OperationsPage view="policies" />} />
           </Routes>

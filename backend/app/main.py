@@ -1,11 +1,12 @@
 """OrderFlow Sentinel – FastAPI Application Entrypoint."""
 from contextlib import asynccontextmanager
-import os
+from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-load_dotenv()
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+load_dotenv(BACKEND_DIR / ".env")
 
 from app.database import create_tables
 from app.seed.demo_data import seed_database
@@ -15,6 +16,7 @@ from app.api import (
     incidents,
     recovery,
     approvals,
+    investigations,
     simulation,
     services,
     audit,
@@ -36,17 +38,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-configured_origins = os.getenv("FRONTEND_ORIGINS")
-allowed_origins = (
-    [origin.strip().rstrip("/") for origin in configured_origins.split(",") if origin.strip()]
-    if configured_origins is not None
-    else ["http://localhost:5173", "http://127.0.0.1:5173"]
-)
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=False,
+    allow_origins=["*"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -62,6 +57,7 @@ app.include_router(orders.router, prefix="/api")
 app.include_router(incidents.router, prefix="/api")
 app.include_router(recovery.router, prefix="/api")
 app.include_router(approvals.router, prefix="/api")
+app.include_router(investigations.router, prefix="/api")
 app.include_router(simulation.router, prefix="/api")
 app.include_router(services.router, prefix="/api")
 app.include_router(audit.router, prefix="/api")

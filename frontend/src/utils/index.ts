@@ -6,29 +6,54 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-export function formatDate(date: string): string {
-  return new Date(date).toLocaleString('en-GB', {
+export function parseTimestamp(value: string | null | undefined): Date | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const timestamp = trimmed.includes('T')
+    ? trimmed
+    : trimmed.includes(' ')
+      ? trimmed.replace(' ', 'T')
+      : `${trimmed}T00:00:00`;
+  const hasTimezone = /(?:z|[+-]\d{2}:?\d{2})$/i.test(timestamp);
+  const parsed = new Date(hasTimezone ? timestamp : `${timestamp}Z`);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+export function formatDate(date: string | null | undefined): string {
+  const parsed = parseTimestamp(date);
+  if (!parsed) return '—';
+  return parsed.toLocaleString('en-GB', {
     day: '2-digit', month: 'short', year: 'numeric',
     hour: '2-digit', minute: '2-digit',
+    hourCycle: 'h23',
   });
 }
 
-export function formatDateShort(date: string): string {
-  return new Date(date).toLocaleString('en-GB', {
+export function formatDateShort(date: string | null | undefined): string {
+  const parsed = parseTimestamp(date);
+  if (!parsed) return '—';
+  return parsed.toLocaleString('en-GB', {
     day: '2-digit', month: 'short',
     hour: '2-digit', minute: '2-digit',
+    hourCycle: 'h23',
   });
 }
 
-export function timeAgo(date: string): string {
-  const seconds = Math.floor((Date.now() - new Date(date).getTime()) / 1000);
-  if (seconds < 60) return `${seconds}s ago`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
+export function timeAgo(date: string | null | undefined): string {
+  const parsed = parseTimestamp(date);
+  if (!parsed) return '—';
+  const currentTime = Date.now();
+  const difference = Math.floor((currentTime - parsed.getTime()) / 1000);
+  const elapsed = Math.abs(difference);
+  const future = difference < 0;
+  const suffix = (amount: number, unit: string) => future ? `in ${amount}${unit}` : `${amount}${unit} ago`;
+  if (elapsed < 60) return suffix(elapsed, 's');
+  const minutes = Math.floor(elapsed / 60);
+  if (minutes < 60) return suffix(minutes, 'm');
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ago`;
+  if (hours < 24) return suffix(hours, 'h');
+  return suffix(Math.floor(hours / 24), 'd');
 }
 
 export function formatCurrency(amount: number): string {
@@ -62,6 +87,9 @@ export function getStatusColor(status: IncidentStatus): string {
     case 'diagnosing': return 'bg-purple-100 text-purple-800 border-purple-200';
     case 'recovering': return 'bg-blue-100 text-blue-800 border-blue-200';
     case 'pending_approval': return 'bg-amber-100 text-amber-800 border-amber-200';
+    case 'investigation_required': return 'bg-orange-100 text-orange-800 border-orange-200';
+    case 'investigating': return 'bg-purple-100 text-purple-800 border-purple-200';
+    case 'recovery_failed': return 'bg-red-100 text-red-800 border-red-200';
     case 'resolved': return 'bg-teal-100 text-teal-800 border-teal-200';
     case 'escalated': return 'bg-orange-100 text-orange-800 border-orange-200';
   }

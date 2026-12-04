@@ -1,6 +1,4 @@
 """Incidents API endpoints."""
-import logging
-import os
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -9,12 +7,13 @@ from app.database import get_db
 from app.models import Incident, OrderEvent, ServiceHealth, AuditRecord
 from app.schemas import IncidentStatusUpdate
 from app.diagnosis.engine import DiagnosisEngine
+from app.diagnosis.gemini import enrich_explanation
+from app.recovery.orchestrator import ensure_investigation_task
 from app.utils.helpers import new_id, now
 from app.api.serializers import serialize_incident, serialize_event
 
 router = APIRouter(prefix="/incidents", tags=["Incidents"])
 diagnosis_engine = DiagnosisEngine()
-logger = logging.getLogger(__name__)
 
 
 @router.get("")
@@ -98,29 +97,14 @@ def diagnose_incident(incident_id: str, db: Session = Depends(get_db)):
     }
 
     result = diagnosis_engine.diagnose(inc_data, event_dicts, health_map)
-    explanation = result.explanation
-    is_llm_generated = False
-
-    # Optional Gemini enrichment if GEMINI_API_KEY is configured
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if gemini_key and gemini_key != "your_gemini_api_key_here":
-        try:
-            import google.generativeai as genai
-            genai.configure(api_key=gemini_key)
-            model = genai.GenerativeModel("gemini-1.5-flash")
-            prompt = (
-                f"You are an SRE assistant for OrderFlow Sentinel. Briefly explain this incident in 2-3 clear sentences "
-                f"for an operations engineer:\n"
-                f"Service: {inc.service}\nFailure Type: {inc.failure_type}\n"
-                f"HTTP Status: {inc.http_status_code}\n"
-                f"Rule-based Root Cause: {result.root_cause}\nRecommended Action: {result.recommended_action}"
-            )
-            resp = model.generate_content(prompt)
-            if resp and resp.text:
-                explanation = resp.text.strip()
-                is_llm_generated = True
-        except Exception:
-            logger.exception("Optional Gemini diagnosis enrichment failed; using rule-based explanation.")
+    explanation, is_llm_generated = enrich_explanation(
+        fallback=result.explanation,
+        service=inc.service,
+        failure_type=inc.failure_type,
+        http_status=inc.http_status_code,
+        root_cause=result.root_cause,
+        recommended_action=result.recommended_action,
+    )
 
     # Persist diagnosis onto incident
     inc.failure_category = result.failure_category
@@ -141,7 +125,12 @@ def diagnose_incident(incident_id: str, db: Session = Depends(get_db)):
         order_id=inc.order_id,
         action="diagnosis_completed",
         actor="system",
-        description=f"Diagnosed {inc.incident_number}: {result.root_cause} (confidence {result.confidence:.0%}).",
+        description=(
+            f"Diagnosed {inc.incident_number}: {result.root_cause} "
+            f"(confidence {result.confidence:.0%})."
+            if result.confidence is not None
+            else f"Diagnosed {inc.incident_number}: {result.root_cause} (confidence unavailable)."
+        ),
         created_at=now(),
     )
     db.add(audit)
@@ -157,6 +146,10 @@ def diagnose_incident(incident_id: str, db: Session = Depends(get_db)):
         "recommended_action": result.recommended_action,
         "recovery_policy": result.recovery_policy,
         "confidence": result.confidence,
+        "rule_id": result.rule_id,
+        "cause_status": result.cause_status,
+        "affected_dependency": result.affected_dependency,
+        "action_safety": result.action_safety,
         "explanation": explanation,
         "is_llm_generated": is_llm_generated,
     }
@@ -179,15 +172,21 @@ def update_incident_status(
             status_code=422,
             detail="Use diagnosis and recovery workflows for other incident state transitions.",
         )
-    inc.status = payload.status
-    inc.updated_at = now()
+    ensure_investigation_task(
+        db,
+        inc,
+        "Operations requested further investigation.",
+        evidence={"incident_evidence": inc.evidence},
+        missing_information="Record investigation findings before recovery is evaluated.",
+        recommended_investigation="Review linked order events, service health, and previous recovery attempts.",
+    )
     db.add(AuditRecord(
         id=new_id(),
         incident_id=inc.id,
         order_id=inc.order_id,
-        action="incident_escalated",
+        action="incident_investigation_requested",
         actor="human",
-        description="Incident escalated for manual operations review.",
+        description="Incident routed to the operations investigation queue.",
         created_at=now(),
     ))
     db.commit()

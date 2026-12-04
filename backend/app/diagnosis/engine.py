@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from app.diagnosis.rules import find_rule, RULES
+from app.recovery.action_safety import action_safety
 
 
 @dataclass
@@ -15,9 +16,12 @@ class DiagnosisResult:
     risk_level: str
     recommended_action: str
     recovery_policy: str
-    confidence: float
+    confidence: Optional[float]
     explanation: str
     rule_id: Optional[str] = None
+    cause_status: str = "probable"
+    affected_dependency: str = ""
+    action_safety: Dict[str, Any] = field(default_factory=dict)
 
 
 class DiagnosisEngine:
@@ -86,17 +90,22 @@ class DiagnosisEngine:
                 risk_level="high",
                 recommended_action="escalate_unknown",
                 recovery_policy="manual_escalation",
-                confidence=0.50,
+                confidence=None,
                 explanation="No diagnosis rule matched this failure signature. Manual investigation required.",
                 rule_id=None,
+                cause_status="unknown",
+                affected_dependency=service,
+                action_safety=action_safety("escalate_unknown"),
             )
 
-        # Adjust confidence downward if service health is degraded
+        # Health degradation is contradictory evidence, not proof of the diagnosed cause.
         confidence = rule["confidence"]
         if svc_health.get("status") == "degraded":
-            confidence = min(confidence + 0.03, 0.99)
+            confidence = max(confidence - 0.05, 0.0) if confidence is not None else None
+        elif svc_health.get("status") == "offline":
+            confidence = max(confidence - 0.10, 0.0) if confidence is not None else None
         if svc_health.get("error_rate", 0.0) > 0.5:
-            confidence = max(confidence - 0.05, 0.50)
+            confidence = max(confidence - 0.05, 0.0) if confidence is not None else None
 
         return DiagnosisResult(
             failure_category=rule["failure_category"],
@@ -106,7 +115,10 @@ class DiagnosisEngine:
             risk_level=rule["risk_level"],
             recommended_action=rule["recommended_action"],
             recovery_policy=rule["recovery_policy"],
-            confidence=round(confidence, 4),
+            confidence=round(confidence, 4) if confidence is not None else None,
             explanation=rule["explanation"],
             rule_id=rule.get("id"),
+            cause_status="unknown" if rule.get("id") == "R008" else "probable",
+            affected_dependency=service,
+            action_safety=action_safety(rule["recommended_action"]),
         )

@@ -2,7 +2,7 @@
 from __future__ import annotations
 import json
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 
@@ -11,11 +11,26 @@ def new_id() -> str:
 
 
 def now() -> datetime:
-    return datetime.utcnow()
+    """Return the current UTC time as a timezone-aware datetime."""
+    return datetime.now(timezone.utc)
 
 
 def sla_deadline(hours: int = 24) -> datetime:
-    return datetime.utcnow() + timedelta(hours=hours)
+    return now() + timedelta(hours=hours)
+
+
+def parse_utc_datetime(value: Optional[str]) -> Optional[datetime]:
+    """Parse ISO timestamps, treating legacy timezone-less values as UTC."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        normalized = f"{value[:-1]}+00:00" if value.endswith(("Z", "z")) else value
+        parsed = datetime.fromisoformat(normalized)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def serialize_metadata(val: Optional[Dict[str, Any]]) -> str:

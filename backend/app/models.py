@@ -1,8 +1,31 @@
 import json
-from datetime import datetime
+from datetime import timezone
 from sqlalchemy import Column, String, Integer, Float, Boolean, DateTime, Text, ForeignKey
 from sqlalchemy.orm import relationship
+from sqlalchemy.types import TypeDecorator
 from app.database import Base
+from app.utils.helpers import now
+
+
+class UTCDateTime(TypeDecorator):
+    """Keep legacy naive-UTC storage while exposing aware UTC values to Python."""
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value, _dialect):
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+    def process_result_value(self, value, _dialect):
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
 
 
 def _json_default(val):
@@ -27,9 +50,9 @@ class Order(Base):
     status = Column(String, default="created")
     current_stage = Column(String, default="created")
     total_amount = Column(Float, default=0.0)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-    sla_deadline = Column(DateTime, nullable=True)
+    created_at = Column(UTCDateTime(), default=now)
+    updated_at = Column(UTCDateTime(), default=now, onupdate=now)
+    sla_deadline = Column(UTCDateTime(), nullable=True)
     is_demo = Column(Boolean, default=False)
     metadata_ = Column("metadata", Text, default="{}")
 
@@ -62,7 +85,7 @@ class OrderEvent(Base):
     status = Column(String, default="pending")  # success/failure/pending
     http_status = Column(Integer, nullable=True)
     response_time_ms = Column(Integer, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(UTCDateTime(), default=now)
     metadata_ = Column("metadata", Text, default="{}")
 
     order = relationship("Order", back_populates="events")
@@ -96,9 +119,9 @@ class Incident(Base):
     ai_confidence = Column(Float, default=0.0)
     recommended_action = Column(String, default="")
     recovery_policy = Column(String, default="")
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-    resolved_at = Column(DateTime, nullable=True)
+    created_at = Column(UTCDateTime(), default=now)
+    updated_at = Column(UTCDateTime(), default=now, onupdate=now)
+    resolved_at = Column(UTCDateTime(), nullable=True)
     http_status_code = Column(Integer, nullable=True)
     error_message = Column(Text, default="")
     is_demo = Column(Boolean, default=False)
@@ -106,6 +129,7 @@ class Incident(Base):
     order = relationship("Order", back_populates="incidents")
     recovery_actions = relationship("RecoveryAction", back_populates="incident", cascade="all, delete-orphan")
     approvals = relationship("Approval", back_populates="incident", cascade="all, delete-orphan")
+    investigation_tasks = relationship("InvestigationTask", back_populates="incident", cascade="all, delete-orphan")
     audit_records = relationship("AuditRecord", back_populates="incident")
     notifications = relationship("CustomerNotification", back_populates="incident")
     feedback = relationship("Feedback", back_populates="incident", cascade="all, delete-orphan")
@@ -138,9 +162,9 @@ class RecoveryAction(Base):
     max_retries = Column(Integer, default=3)
     result = Column(Text, nullable=True)
     error = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    executed_at = Column(DateTime, nullable=True)
-    completed_at = Column(DateTime, nullable=True)
+    created_at = Column(UTCDateTime(), default=now)
+    executed_at = Column(UTCDateTime(), nullable=True)
+    completed_at = Column(UTCDateTime(), nullable=True)
     metadata_ = Column("metadata", Text, default="{}")
 
     incident = relationship("Incident", back_populates="recovery_actions")
@@ -172,11 +196,42 @@ class Approval(Base):
     status = Column(String, default="pending")
     reviewer = Column(String, nullable=True)
     reviewer_notes = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    reviewed_at = Column(DateTime, nullable=True)
+    created_at = Column(UTCDateTime(), default=now)
+    reviewed_at = Column(UTCDateTime(), nullable=True)
 
     incident = relationship("Incident", back_populates="approvals")
     recovery_action = relationship("RecoveryAction", back_populates="approvals")
+
+    @property
+    def evidence(self):
+        try:
+            return json.loads(self.evidence_ or "{}")
+        except Exception:
+            return {}
+
+    @evidence.setter
+    def evidence(self, val):
+        self.evidence_ = json.dumps(val) if val else "{}"
+
+
+class InvestigationTask(Base):
+    __tablename__ = "investigation_tasks"
+
+    id = Column(String, primary_key=True, index=True)
+    incident_id = Column(String, ForeignKey("incidents.id"), nullable=False)
+    order_id = Column(String, ForeignKey("orders.id"), nullable=False)
+    reason = Column(Text, nullable=False)
+    evidence_ = Column("evidence", Text, default="{}")
+    missing_information = Column(Text, default="")
+    recommended_investigation = Column(Text, default="")
+    assigned_to = Column(String, default="operations")
+    status = Column(String, default="open")
+    findings = Column(Text, default="")
+    created_at = Column(UTCDateTime(), default=now)
+    updated_at = Column(UTCDateTime(), default=now, onupdate=now)
+    completed_at = Column(UTCDateTime(), nullable=True)
+
+    incident = relationship("Incident", back_populates="investigation_tasks")
 
     @property
     def evidence(self):
@@ -200,7 +255,7 @@ class AuditRecord(Base):
     actor = Column(String, default="system")
     description = Column(Text, nullable=False)
     metadata_ = Column("metadata", Text, default="{}")
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(UTCDateTime(), default=now)
 
     incident = relationship("Incident", back_populates="audit_records")
     order = relationship("Order", back_populates="audit_records")
@@ -225,7 +280,7 @@ class CustomerNotification(Base):
     incident_id = Column(String, ForeignKey("incidents.id"), nullable=True)
     message = Column(Text, nullable=False)
     type = Column(String, default="info")
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(UTCDateTime(), default=now)
     is_read = Column(Boolean, default=False)
 
     order = relationship("Order", back_populates="notifications")
@@ -240,7 +295,7 @@ class ServiceHealth(Base):
     status = Column(String, default="online")
     response_time_ms = Column(Integer, default=100)
     error_rate = Column(Float, default=0.0)
-    last_checked = Column(DateTime, default=datetime.utcnow)
+    last_checked = Column(UTCDateTime(), default=now)
     metadata_ = Column("metadata", Text, default="{}")
 
     @property
@@ -271,8 +326,8 @@ class RecoveryPolicy(Base):
     sla_threshold_minutes = Column(Integer, default=60)
     enabled = Column(Boolean, default=True)
     description = Column(Text, default="")
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(UTCDateTime(), default=now)
+    updated_at = Column(UTCDateTime(), default=now, onupdate=now)
 
 
 class Feedback(Base):
@@ -283,6 +338,6 @@ class Feedback(Base):
     diagnosis_correct = Column(Boolean, nullable=True)
     recovery_successful = Column(Boolean, nullable=True)
     notes = Column(Text, default="")
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(UTCDateTime(), default=now)
 
     incident = relationship("Incident", back_populates="feedback")

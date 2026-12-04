@@ -1,5 +1,5 @@
 """Audit and learning history API endpoints."""
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Optional
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
@@ -66,7 +66,7 @@ def list_feedback(db: Session = Depends(get_db)):
 def get_resolution_trends(db: Session = Depends(get_db)):
     incidents = db.query(Incident).all()
     actions = db.query(RecoveryAction).all()
-    today = datetime.utcnow().date()
+    today = now().date()
     trends = []
     for i in range(6, -1, -1):
         d = today - timedelta(days=i)

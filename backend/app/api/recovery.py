@@ -9,8 +9,12 @@ from app.models import (
     Incident, Order, OrderEvent, RecoveryAction, RecoveryPolicy,
     Approval, AuditRecord, ServiceHealth,
 )
-from app.diagnosis.engine import DiagnosisEngine, DiagnosisResult
-from app.recovery.orchestrator import RecoveryExecutionError, RecoveryOrchestrator
+from app.diagnosis.engine import DiagnosisEngine
+from app.recovery.orchestrator import (
+    RecoveryExecutionError,
+    RecoveryOrchestrator,
+    ensure_investigation_task,
+)
 from app.utils.helpers import new_id, now
 from app.api.serializers import (
     serialize_incident, serialize_recovery_action, serialize_policy,
@@ -31,17 +35,16 @@ def evaluate_recovery(incident_id: str, db: Session = Depends(get_db)):
     inc = db.query(Incident).filter(Incident.id == incident_id).first()
     if not inc:
         raise HTTPException(status_code=404, detail="Incident not found")
-    if inc.status in ("resolved", "escalated"):
+    if inc.status == "resolved":
         raise HTTPException(
             status_code=409,
-            detail=f"Incident in '{inc.status}' state cannot be evaluated for recovery.",
+            detail="A verified resolved incident cannot be evaluated again.",
         )
-
-    policy = (
-        db.query(RecoveryPolicy)
-        .filter(RecoveryPolicy.failure_type == inc.failure_type, RecoveryPolicy.enabled == True)
-        .first()
-    )
+    if inc.status in ("investigation_required", "investigating", "recovery_failed", "escalated"):
+        raise HTTPException(
+            status_code=409,
+            detail="Complete or reopen the linked investigation before re-evaluating recovery.",
+        )
 
     events = db.query(OrderEvent).filter(OrderEvent.order_id == inc.order_id).all()
     health_rows = db.query(ServiceHealth).all()
@@ -65,6 +68,17 @@ def evaluate_recovery(incident_id: str, db: Session = Depends(get_db)):
         [serialize_event(e) for e in events],
         health_map,
     )
+    policy = (
+        db.query(RecoveryPolicy)
+        .filter(RecoveryPolicy.name == diag.recovery_policy)
+        .first()
+    )
+    if not policy:
+        policy = (
+            db.query(RecoveryPolicy)
+            .filter(RecoveryPolicy.failure_type == inc.failure_type)
+            .first()
+        )
 
     decision = orchestrator.evaluate(inc, diag, policy, db)
     ra = db.query(RecoveryAction).filter(RecoveryAction.id == decision.recovery_action_id).first()
@@ -95,19 +109,168 @@ def evaluate_recovery(incident_id: str, db: Session = Depends(get_db)):
             db.refresh(existing_ap)
         approval_obj = serialize_approval(existing_ap)
 
+    execution_result = None
+    verification_result = None
+    payment_observation = (
+        db.query(OrderEvent)
+        .filter(
+            OrderEvent.order_id == inc.order_id,
+            OrderEvent.event_type == "payment_ledger_observed",
+        )
+        .first()
+        if ra and ra.action_type == "verify_payment_status"
+        else None
+    )
+    payment_reconciliation_waiting = bool(
+        ra
+        and ra.action_type == "verify_payment_status"
+        and not payment_observation
+    )
+    if (
+        decision.decision in ("auto_recover", "conditional")
+        and ra
+        and not payment_reconciliation_waiting
+    ):
+        try:
+            execution_result = orchestrator.execute(ra, db)
+        except RecoveryExecutionError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Policy allowed this action, but execution failed: {exc}",
+            ) from exc
+        db.refresh(ra)
+
+        has_business_observation = False
+        if ra.action_type == "resume_order_processing":
+            has_business_observation = True
+        elif ra.action_type == "duplicate_order_check":
+            has_business_observation = True
+        elif ra.action_type == "verify_payment_status":
+            has_business_observation = (
+                db.query(OrderEvent)
+                .filter(
+                    OrderEvent.order_id == inc.order_id,
+                    OrderEvent.event_type == "payment_ledger_observed",
+                )
+                .first()
+                is not None
+            )
+        elif ra.action_type in ("retry_with_backoff", "bounded_retry_inventory"):
+            has_business_observation = (
+                db.query(OrderEvent)
+                .filter(
+                    OrderEvent.order_id == inc.order_id,
+                    OrderEvent.event_type == "inventory_reservation_observed",
+                    OrderEvent.created_at >= ra.executed_at,
+                )
+                .first()
+                is not None
+            )
+        elif ra.action_type == "reroute_inventory":
+            has_business_observation = (
+                db.query(OrderEvent)
+                .filter(
+                    OrderEvent.order_id == inc.order_id,
+                    OrderEvent.event_type == "inventory_reservation_observed",
+                    OrderEvent.created_at >= ra.executed_at,
+                )
+                .first()
+                is not None
+            )
+        elif ra.action_type == "retry_provisioning_activation":
+            has_business_observation = (
+                db.query(OrderEvent)
+                .filter(
+                    OrderEvent.order_id == inc.order_id,
+                    OrderEvent.event_type == "provisioning_activation_observed",
+                    OrderEvent.created_at >= ra.executed_at,
+                )
+                .first()
+                is not None
+            )
+        elif ra.action_type == "request_customer_correction":
+            has_business_observation = (
+                db.query(OrderEvent)
+                .filter(
+                    OrderEvent.order_id == inc.order_id,
+                    OrderEvent.event_type == "customer_correction_requested",
+                    OrderEvent.created_at >= ra.executed_at,
+                )
+                .first()
+                is not None
+            )
+        elif ra.action_type == "reconcile_warehouse_event":
+            has_business_observation = (
+                db.query(OrderEvent)
+                .filter(
+                    OrderEvent.order_id == inc.order_id,
+                    OrderEvent.event_type.in_((
+                        "warehouse_acknowledged",
+                        "warehouse_event_received",
+                        "warehouse_reconciled",
+                        "warehouse_replay_observed",
+                    )),
+                    OrderEvent.status == "success",
+                )
+                .first()
+                is not None
+            )
+        elif ra.action_type == "rate_limit_backoff":
+            has_business_observation = (
+                db.query(OrderEvent)
+                .filter(
+                    OrderEvent.order_id == inc.order_id,
+                    OrderEvent.event_type == "rate_limit_retry_observed",
+                    OrderEvent.created_at >= ra.executed_at,
+                )
+                .first()
+                is not None
+            )
+        if has_business_observation:
+            order = db.query(Order).filter(Order.id == inc.order_id).first()
+            if order:
+                verification_result = orchestrator.verify_outcome(inc, order, db)
+
     conditions_checked = [
-        f"Risk level evaluated: {decision.risk_level.upper()}",
-        f"Diagnosis confidence: {diag.confidence:.0%} (threshold: {(policy.confidence_threshold if policy else 0.80):.0%})",
+        f"Diagnosis risk: {decision.diagnosis_risk_level.upper()}",
+        f"Recovery action risk: {decision.risk_level.upper()}",
+        (
+            f"Diagnosis confidence: {diag.confidence:.0%} "
+            f"(threshold: {(policy.confidence_threshold if policy else 0.80):.0%})"
+            if diag.confidence is not None
+            else "Diagnosis confidence: unavailable; additional evidence is required."
+        ),
         f"Policy matched: {policy.name if policy else decision.policy_name}",
-        f"Auto-recover allowed: {'Yes' if (policy and policy.auto_recover) else 'No'}",
+        f"Automation eligible: {'Yes' if decision.automation_eligible else 'No'}",
+        f"Action safety: {decision.safety.get('rationale', '')}",
     ]
-    conditions_met = decision.decision in ("auto_recover", "conditional")
+    if decision.eligibility_evidence.get("reason"):
+        conditions_checked.append(f"Eligibility: {decision.eligibility_evidence['reason']}")
+    if payment_reconciliation_waiting:
+        conditions_checked.append(
+            "Payment ledger observation is unavailable; reconciliation was not executed and no payment retry is authorized."
+        )
+    conditions_met = (
+        decision.decision in ("auto_recover", "conditional")
+        and decision.automation_eligible
+    )
 
     return {
         "incident_id": inc.id,
         "risk_level": decision.risk_level,
+        "diagnosis_risk_level": decision.diagnosis_risk_level,
         "decision": decision.decision,
         "reason": decision.reason,
+        "automation_eligible": decision.automation_eligible,
+        "eligibility_evidence": decision.eligibility_evidence,
+        "action_safety": decision.safety,
+        "diagnosis": {
+            "rule_id": diag.rule_id,
+            "cause_status": diag.cause_status,
+            "affected_dependency": diag.affected_dependency,
+            "confidence": diag.confidence,
+            "evidence": diag.evidence,
+        },
         "policy": serialize_policy(policy) if policy else {
             "id": "default",
             "name": decision.policy_name,
@@ -129,6 +292,19 @@ def evaluate_recovery(incident_id: str, db: Session = Depends(get_db)):
         "conditions_checked": conditions_checked,
         "recovery_action": serialize_recovery_action(ra) if ra else None,
         "approval": approval_obj,
+        "execution": {
+            "success": execution_result.success,
+            "message": execution_result.message,
+            "metadata": execution_result.metadata,
+        } if execution_result else None,
+        "verification": {
+            "status": verification_result.status,
+            "message": verification_result.message,
+            "evidence": verification_result.evidence,
+            "incident_status": verification_result.incident_status,
+            "order_status": verification_result.order_status,
+            "verified_at": verification_result.verified_at.isoformat() if verification_result.verified_at else None,
+        } if verification_result else None,
     }
 
 
@@ -178,6 +354,9 @@ def verify_recovery(incident_id: str, db: Session = Depends(get_db)):
         "message": res.message,
         "order_status": res.order_status,
         "incident_status": res.incident_status,
+        "status": res.status,
+        "evidence": res.evidence,
+        "verified_at": res.verified_at.isoformat() if res.verified_at else None,
     }
 
 
@@ -190,15 +369,20 @@ def escalate_incident(
     inc = db.query(Incident).filter(Incident.id == incident_id).first()
     if not inc:
         raise HTTPException(status_code=404, detail="Incident not found")
-    inc.status = "escalated"
-    inc.updated_at = now()
-
     reason = body.reason if body and body.reason else "Escalated to operations team for manual intervention."
+    ensure_investigation_task(
+        db,
+        inc,
+        reason,
+        evidence={"incident_evidence": inc.evidence},
+        missing_information=reason,
+        recommended_investigation="Review incident evidence and determine whether a policy-authorized action is safe.",
+    )
     audit = AuditRecord(
         id=new_id(),
         incident_id=inc.id,
         order_id=inc.order_id,
-        action="incident_escalated",
+        action="incident_investigation_requested",
         actor="human",
         description=reason,
         created_at=now(),

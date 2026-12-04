@@ -85,19 +85,49 @@ def escalate_sla_breach(context: Dict[str, Any]) -> Tuple[bool, str, Dict[str, A
 
 
 def request_customer_correction(context: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
-    """Send notification to customer requesting data correction."""
+    """Prepare a customer correction request without changing customer data."""
     customer_email = context.get("customer_email", "customer@example.com")
     correction_type = context.get("correction_type", "address")
     return (
         True,
-        f"Customer correction request sent to {customer_email} for {correction_type}.",
+        f"Customer correction request prepared for {customer_email} ({correction_type}); submitted data was not changed.",
         {
-            "notification_sent": True,
-            "channel": "email",
+            "notification_prepared": True,
             "correction_type": correction_type,
             "recipient": customer_email,
         },
     )
+
+
+def reroute_inventory(context: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+    """Reroute only when the simulated alternate warehouse confirms availability."""
+    result = context.get("alternate_warehouse_result", "unknown")
+    if result != "available":
+        return False, "Alternate warehouse stock was not confirmed; the order was not rerouted.", {
+            "alternate_warehouse_result": result,
+            "rerouted": False,
+        }
+    return True, "Alternate warehouse confirmed stock and accepted the router reservation.", {
+        "alternate_warehouse_result": result,
+        "rerouted": True,
+        "warehouse": "alternate",
+    }
+
+
+def retry_provisioning_activation(context: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+    """Retry activation once and report only the configured simulator response."""
+    result = context.get("provisioning_result", "unknown")
+    if result != "active":
+        return False, "Provisioning retry did not confirm an active service.", {
+            "provisioning_result": result,
+            "activation_confirmed": False,
+            "attempts": 1,
+        }
+    return True, "Provisioning retry returned an active service response.", {
+        "provisioning_result": result,
+        "activation_confirmed": True,
+        "attempts": 1,
+    }
 
 
 def rate_limit_backoff(context: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
@@ -124,15 +154,13 @@ def rate_limit_backoff(context: Dict[str, Any]) -> Tuple[bool, str, Dict[str, An
 
 def duplicate_order_check(context: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
     """Identify and flag the duplicate order."""
-    original_order = context.get("original_order_number", "ORD-XXXX")
-    duplicate_order = context.get("duplicate_order_number", "ORD-YYYY")
+    original_order = context.get("original_order_number", "the original order")
     return (
         True,
-        f"Duplicate detected: {duplicate_order} duplicates {original_order}. Pending human review.",
+        f"Duplicate submission was blocked; original order {original_order} remains unchanged.",
         {
             "original": original_order,
-            "duplicate": duplicate_order,
-            "action_taken": "flagged_for_review",
+            "action_taken": "duplicate_blocked",
         },
     )
 
@@ -164,6 +192,8 @@ ACTION_EXECUTORS = {
     "reconcile_warehouse_event": reconcile_warehouse_event,
     "escalate_sla_breach": escalate_sla_breach,
     "request_customer_correction": request_customer_correction,
+    "reroute_inventory": reroute_inventory,
+    "retry_provisioning_activation": retry_provisioning_activation,
     "rate_limit_backoff": rate_limit_backoff,
     "duplicate_order_check": duplicate_order_check,
     "escalate_unknown": escalate_unknown,

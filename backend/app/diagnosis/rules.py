@@ -85,12 +85,13 @@ RULES: List[Dict[str, Any]] = [
         "root_cause": (
             "Order has exceeded its SLA deadline without reaching the completed state."
         ),
-        "recommended_action": "escalate_sla_breach",
-        "recovery_policy": "sla_escalation",
+        "recommended_action": "resume_order_processing",
+        "recovery_policy": "order_delay_recovery",
         "confidence": 0.98,
         "explanation": (
-            "The order SLA deadline has passed. Escalation to the operations team is required "
-            "to investigate root cause and apply service credits if necessary."
+            "The order SLA deadline has passed. Sentinel checks persisted stage history, "
+            "unresolved incidents, and current/next service health before permitting one "
+            "normal order transition; otherwise it routes the case for investigation."
         ),
     },
     # -----------------------------------------------------------------------
@@ -171,10 +172,10 @@ RULES: List[Dict[str, Any]] = [
         "root_cause": "An unrecognised failure occurred. Manual investigation is required.",
         "recommended_action": "escalate_unknown",
         "recovery_policy": "manual_escalation",
-        "confidence": 0.60,
+        "confidence": None,
         "explanation": (
-            "No deterministic rule matched this failure. The confidence is low and automatic "
-            "recovery is unsafe. The incident is escalated to the operations team."
+            "No deterministic rule matched this failure. There is not enough evidence to assign "
+            "a diagnosis confidence or authorize automatic recovery."
         ),
     },
     # -----------------------------------------------------------------------
@@ -189,12 +190,12 @@ RULES: List[Dict[str, Any]] = [
         "severity": "high",
         "risk_level": "high",
         "root_cause": "Inventory service reports insufficient stock to fulfil the order.",
-        "recommended_action": "request_customer_correction",
-        "recovery_policy": "customer_correction",
+        "recommended_action": "reroute_inventory",
+        "recovery_policy": "alternate_warehouse_routing",
         "confidence": 0.94,
         "explanation": (
-            "HTTP 409 Conflict from inventory indicates the requested quantity is not "
-            "available. The order must be amended or placed on hold."
+            "HTTP 409 Conflict from the assigned inventory source indicates the requested "
+            "quantity is unavailable. Rerouting is safe only when another warehouse confirms stock."
         ),
     },
     # -----------------------------------------------------------------------
@@ -232,12 +233,13 @@ RULES: List[Dict[str, Any]] = [
         "severity": "medium",
         "risk_level": "medium",
         "root_cause": "Order has been stuck in a processing stage longer than expected.",
-        "recommended_action": "escalate_sla_breach",
+        "recommended_action": "resume_order_processing",
         "recovery_policy": "order_delay_recovery",
         "confidence": 0.80,
         "explanation": (
             "The order has not advanced stages within the expected time. "
-            "Replaying downstream events may unblock the order."
+            "A single normal stage transition may unblock the order only when persisted "
+            "stage history, service health, and incident checks make it safe."
         ),
     },
     # -----------------------------------------------------------------------
@@ -257,6 +259,43 @@ RULES: List[Dict[str, Any]] = [
         "confidence": 0.96,
         "explanation": (
             "Applying the Retry-After delay from the response header and retrying is safe."
+        ),
+    },
+    {
+        "id": "R013",
+        "failure_type": "inventory_rejection",
+        "service": "inventory",
+        "http_status": 409,
+        "failure_category": "business",
+        "severity": "medium",
+        "risk_level": "low",
+        "root_cause": (
+            "The assigned warehouse has no router available; an alternate warehouse "
+            "must confirm stock before the order can be rerouted."
+        ),
+        "recommended_action": "reroute_inventory",
+        "recovery_policy": "alternate_warehouse_routing",
+        "confidence": 0.94,
+        "explanation": (
+            "The assigned warehouse reported no router stock. Sentinel checks alternate "
+            "warehouse availability and reroutes only when a reservation is confirmed."
+        ),
+    },
+    {
+        "id": "R014",
+        "failure_type": "provisioning_failure",
+        "service": "provisioning",
+        "http_status": 503,
+        "failure_category": "technical",
+        "severity": "high",
+        "risk_level": "low",
+        "root_cause": "The broadband activation service returned HTTP 503 during provisioning.",
+        "recommended_action": "retry_provisioning_activation",
+        "recovery_policy": "provisioning_retry",
+        "confidence": 0.93,
+        "explanation": (
+            "The activation service is temporarily unavailable. Sentinel performs a "
+            "bounded idempotent retry and verifies the persisted activation result."
         ),
     },
 ]

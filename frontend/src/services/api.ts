@@ -20,10 +20,15 @@ import type {
   InjectFailureRequest,
   CreateOrderRequest,
   Scenario,
+  SlaScanResult,
+  BusinessOutcome,
+  InvestigationTask,
+  BroadbandScenarioRun,
+  BroadbandScenarioRunRequest,
 } from '../types';
 
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL || '/api',
+  baseURL: '/api',
   headers: { 'Content-Type': 'application/json' },
   timeout: 30000,
 });
@@ -86,7 +91,15 @@ export const recoveryApi = {
   execute: (incidentId: string) =>
     api.post<RecoveryAction>(`/recovery/execute/${incidentId}`).then(r => r.data),
   verify: (incidentId: string) =>
-    api.post<{ success: boolean; message: string; order_status: string }>(
+    api.post<{
+      success: boolean;
+      message: string;
+      order_status: string;
+      incident_status: string;
+      status: 'VERIFIED' | 'FAILED' | 'PENDING' | 'ESCALATED' | 'UNKNOWN';
+      evidence: Record<string, unknown>;
+      verified_at?: string;
+    }>(
       `/recovery/verify/${incidentId}`
     ).then(r => r.data),
   retry: (incidentId: string) =>
@@ -107,23 +120,54 @@ export const approvalsApi = {
     api.post<Approval>(`/approvals/${id}/reject`, { notes, reviewer }).then(r => r.data),
   escalate: (id: string) =>
     api.post<Approval>(`/approvals/${id}/escalate`).then(r => r.data),
+  assign: (id: string, reviewer: string) =>
+    api.post<Approval>(`/approvals/${id}/assign`, { reviewer }).then(r => r.data),
+};
+
+// ─── Investigations ──────────────────────────────────────────────────────────
+export const investigationsApi = {
+  list: (status = 'all') =>
+    api.get<InvestigationTask[]>('/investigations', { params: { status } }).then(r => r.data),
+  createFromIncident: (incidentId: string) =>
+    api.post<InvestigationTask>(`/investigations/from-incident/${incidentId}`).then(r => r.data),
+  start: (id: string, assigned_to: string) =>
+    api.post<InvestigationTask>(`/investigations/${id}/start`, { assigned_to }).then(r => r.data),
+  complete: (id: string, findings: string, reopen_for_evaluation = true) =>
+    api.post<InvestigationTask>(`/investigations/${id}/complete`, { findings, reopen_for_evaluation }).then(r => r.data),
+  assign: (id: string, assigned_to: string) =>
+    api.post<InvestigationTask>(`/investigations/${id}/assign`, { assigned_to }).then(r => r.data),
 };
 
 // ─── Simulation ───────────────────────────────────────────────────────────────
 export const simulationApi = {
   injectFailure: (data: InjectFailureRequest) =>
-    api.post<{ incident: Incident; order: Order }>('/simulation/inject-failure', data).then(r => r.data),
+    api.post<{
+      incident: Incident;
+      order: Order;
+      automation?: { status: string };
+    }>('/simulation/inject-failure', data).then(r => r.data),
+  recordBusinessOutcome: (
+    incidentId: string,
+    data: { outcome: BusinessOutcome; delay_seconds?: number },
+  ) => api.post<OrderEvent & { automation?: { status: string } }>(
+    `/simulation/incidents/${incidentId}/business-outcome`,
+    data,
+  ).then(r => r.data),
   detectSla: () =>
-    api.post<{ detected: number; incidents: Incident[] }>('/simulation/detect-sla').then(r => r.data),
+    api.post<{ detected: number; incidents: Incident[]; scan_results: SlaScanResult[] }>('/simulation/detect-sla').then(r => r.data),
   resetIncident: (incidentId: string) =>
     api.post<Incident>(`/simulation/reset-incident/${incidentId}`).then(r => r.data),
   createDemoOrder: () =>
     api.post<Order>('/simulation/create-demo-order').then(r => r.data),
   getScenarios: () => api.get<Scenario[]>('/simulation/scenarios').then(r => r.data),
-  runDemo: () =>
-    api.post<DemoState>('/simulation/run-demo').then(r => r.data),
+  runBroadbandScenario: (data: BroadbandScenarioRunRequest) =>
+    api.post<BroadbandScenarioRun>('/simulation/broadband/run', data).then(r => r.data),
+  runDemo: (payment_outcome: 'payment_confirmed' | 'payment_unknown' | 'payment_not_found') =>
+    api.post<DemoState>('/simulation/run-demo', { payment_outcome }).then(r => r.data),
   getDemoStatus: () =>
     api.get<DemoState>('/simulation/demo-status').then(r => r.data),
+  resetDemo: () =>
+    api.post<DemoState>('/simulation/reset-demo').then(r => r.data),
   processOrder: (orderId: string) =>
     api.post<Order>(`/simulation/process-order/${orderId}`).then(r => r.data),
 };

@@ -1,5 +1,5 @@
 import React from 'react';
-import { cn } from '../../utils';
+import { cn, formatDate } from '../../utils';
 
 // ─── Badge ─────────────────────────────────────────────────────────────────
 interface BadgeProps {
@@ -404,7 +404,7 @@ export function TimelineItem({ event, isLast }: TimelineItemProps) {
           )}
         </div>
         <p className="text-xs text-slate-500 mt-0.5">{event.description}</p>
-        <p className="text-xs text-slate-400 mt-0.5">{new Date(event.created_at).toLocaleString('en-GB')}</p>
+        <p className="text-xs text-slate-400 mt-0.5">{formatDate(event.created_at)}</p>
       </div>
     </div>
   );

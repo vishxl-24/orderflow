@@ -6,12 +6,15 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import Order, OrderEvent, Incident, CustomerNotification, AuditRecord
+from app.services.order_processing import (
+    OrderTransitionError,
+    advance_order_stage,
+)
 from app.schemas import OrderCreate, OrderStatusUpdate
 from app.utils.helpers import (
     new_id,
     now,
     sla_deadline,
-    next_stage,
     order_number_from_id,
     incident_number_from_id,
 )
@@ -30,17 +33,6 @@ PRODUCT_PRICES = {
     "Smart Home Bundle": 149.99,
     "Fibre Booster": 19.99,
 }
-
-STAGE_SERVICE_MAP = {
-    "created": "OMS",
-    "payment": "Payment",
-    "inventory": "Inventory",
-    "warehouse": "Warehouse",
-    "logistics": "Logistics",
-    "provisioning": "Provisioning",
-    "completed": "OMS",
-}
-
 
 @router.get("")
 @router.get("/")
@@ -106,6 +98,25 @@ def create_order(payload: OrderCreate, db: Session = Depends(get_db)):
                     },
                 )
 
+            duplicate_request_id = str(payload.metadata.get("request_id") or "").strip()
+            customer_reference = str(
+                payload.metadata.get("customer_reference")
+                or existing_order.metadata_dict.get("customer_reference")
+                or ""
+            ).strip()
+            duplicate_evidence = {
+                "transaction_id": transaction_id,
+                "original_order_id": existing_order.id,
+                "existing_order_number": existing_order.order_number,
+                "duplicate_creation_blocked": True,
+                "duplicate_detection_result": "blocked_before_creation",
+            }
+            if duplicate_request_id:
+                duplicate_evidence["duplicate_request_id"] = duplicate_request_id
+            if customer_reference:
+                duplicate_evidence["customer_reference"] = customer_reference
+            detected_at = now()
+
             incident_count = db.query(Incident).count() + 1
             incident_number = incident_number_from_id(incident_count)
             while db.query(Incident).filter(Incident.incident_number == incident_number).first():
@@ -126,16 +137,12 @@ def create_order(payload: OrderCreate, db: Session = Depends(get_db)):
                     f"Transaction identifier {transaction_id} was already used by "
                     f"order {existing_order.order_number}."
                 ),
-                evidence_=json.dumps({
-                    "transaction_id": transaction_id,
-                    "existing_order_number": existing_order.order_number,
-                    "duplicate_creation_blocked": True,
-                }),
+                evidence_=json.dumps(duplicate_evidence),
                 ai_confidence=0.99,
                 recommended_action="duplicate_order_check",
                 recovery_policy="duplicate_resolution",
-                created_at=now(),
-                updated_at=now(),
+                created_at=detected_at,
+                updated_at=detected_at,
                 http_status_code=409,
                 error_message="Duplicate transaction identifier blocked before order creation.",
                 is_demo=payload.is_demo,
@@ -152,8 +159,8 @@ def create_order(payload: OrderCreate, db: Session = Depends(get_db)):
                 ),
                 status="failure",
                 http_status=409,
-                created_at=now(),
-                metadata_=json.dumps({"transaction_id": transaction_id}),
+                created_at=detected_at,
+                metadata_=json.dumps(duplicate_evidence),
             ))
             db.add(incident)
             db.add(AuditRecord(
@@ -166,13 +173,15 @@ def create_order(payload: OrderCreate, db: Session = Depends(get_db)):
                     f"Duplicate transaction {transaction_id} blocked for "
                     f"{existing_order.order_number}; incident {incident_number} created."
                 ),
-                created_at=now(),
-                metadata_=json.dumps({"transaction_id": transaction_id}),
+                created_at=detected_at,
+                metadata_=json.dumps(duplicate_evidence),
             ))
-            if existing_order.status != "completed":
-                existing_order.status = "on_hold"
-                existing_order.updated_at = now()
             db.commit()
+            from app.api.incidents import diagnose_incident
+            from app.api.recovery import evaluate_recovery
+
+            diagnose_incident(incident.id, db)
+            evaluate_recovery(incident.id, db)
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -339,66 +348,10 @@ def process_order(order_id: str, db: Session = Depends(get_db)):
     order = db.query(Order).filter(Order.id == order_id).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    unresolved_incident = (
-        db.query(Incident)
-        .filter(
-            Incident.order_id == order.id,
-            Incident.status != "resolved",
-        )
-        .first()
-    )
-    if unresolved_incident:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Order cannot advance while incident {unresolved_incident.incident_number} is unresolved.",
-        )
-    if order.status in ("completed", "failed"):
-        return serialize_order(order)
-    if order.status == "on_hold":
-        raise HTTPException(status_code=409, detail="Order is on hold and requires manual review.")
-
-    nxt = next_stage(order.current_stage)
-    if not nxt:
-        order.status = "completed"
-        order.current_stage = "completed"
-    else:
-        order.current_stage = nxt
-        order.status = nxt
-
-    order.updated_at = now()
-    service = STAGE_SERVICE_MAP.get(order.current_stage, "OMS")
-    ev = OrderEvent(
-        id=new_id(),
-        order_id=order.id,
-        event_type=f"stage_{order.current_stage}",
-        stage=order.current_stage,
-        service=service,
-        description=f"Order {order.order_number} progressed to {order.current_stage} ({service}).",
-        status="success",
-        http_status=200,
-        response_time_ms=115,
-        created_at=now(),
-    )
-    db.add(ev)
-    db.add(AuditRecord(
-        id=new_id(),
-        order_id=order.id,
-        action="order_stage_advanced",
-        actor="system",
-        description=f"Order {order.order_number} advanced to {order.current_stage}.",
-        created_at=now(),
-    ))
-
-    if order.current_stage == "completed":
-        notif = CustomerNotification(
-            id=new_id(),
-            order_id=order.id,
-            message=f"Your order {order.order_number} has been completed!",
-            type="success",
-            created_at=now(),
-        )
-        db.add(notif)
-
+    try:
+        advance_order_stage(order, db)
+    except OrderTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     db.commit()
     db.refresh(order)
     return serialize_order(order)

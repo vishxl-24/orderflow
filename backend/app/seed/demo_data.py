@@ -52,7 +52,7 @@ STAGES = ["created", "payment", "inventory", "warehouse", "logistics", "provisio
 
 
 def _make_dt(days_ago: int = 0, hours_ago: int = 0) -> datetime:
-    return datetime.utcnow() - timedelta(days=days_ago, hours=hours_ago)
+    return now() - timedelta(days=days_ago, hours=hours_ago)
 
 
 def _j(val) -> str:
