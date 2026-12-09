@@ -42,9 +42,7 @@ export default function Dashboard() {
   const [demoOpen, setDemoOpen] = useState(false);
   const [demoState, setDemoState] = useState<DemoState | null>(null);
   const [demoRunning, setDemoRunning] = useState(false);
-  const [demoPaymentOutcome, setDemoPaymentOutcome] = useState<
-    'payment_confirmed' | 'payment_unknown' | 'payment_not_found'
-  >('payment_unknown');
+  const [demoScenarioId, setDemoScenarioId] = useState<string>('carrier-downstream-failover');
 
   const loadAll = useCallback(async () => {
     try {
@@ -101,7 +99,7 @@ export default function Dashboard() {
   const handleRunDemo = async () => {
     setDemoRunning(true);
     try {
-      const state = await simulationApi.runDemo(demoPaymentOutcome);
+      const state = await simulationApi.runDemo(demoScenarioId);
       setDemoState(state);
     } catch {
       show('Failed to start demo', 'error');
@@ -113,7 +111,7 @@ export default function Dashboard() {
     try {
       await simulationApi.resetDemo();
       setDemoState(null);
-      setDemoPaymentOutcome('payment_unknown');
+      setDemoScenarioId('carrier-downstream-failover');
       setDemoRunning(false);
       await loadAll();
     } catch {
@@ -378,23 +376,29 @@ export default function Dashboard() {
       </div>
 
       {/* Demo Modal */}
-      <Modal open={demoOpen} onClose={() => setDemoOpen(false)} title="Guided payment-timeout demo" size="lg">
+      <Modal open={demoOpen} onClose={() => setDemoOpen(false)} title="Guided Telecom SRE Remediation Demo" size="lg">
         {!demoState ? (
           <div className="space-y-4">
             <p className="text-sm text-slate-600">
-              This demo uses persisted synthetic order, incident, policy, recovery, verification, and audit workflows. No live payment provider is connected.
+              This demo runs a persisted Telecom & Bandwidth API failure through ingestion, deterministic SRE classification, automated tool execution, verification, and audit logging.
             </p>
             <label className="block text-sm font-medium text-slate-700">
-              Simulated provider-ledger observation
+              Select Telecom SRE Scenario
               <select
-                aria-label="Demo payment outcome"
+                aria-label="Demo telecom scenario"
                 className="mt-1 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
-                value={demoPaymentOutcome}
-                onChange={(event) => setDemoPaymentOutcome(event.target.value as typeof demoPaymentOutcome)}
+                value={demoScenarioId}
+                onChange={(event) => setDemoScenarioId(event.target.value)}
               >
-                <option value="payment_unknown">Unknown — safely hold and escalate (default)</option>
-                <option value="payment_confirmed">Confirmed — reconcile without a second charge</option>
-                <option value="payment_not_found">Not found — do not retry blindly</option>
+                <option value="carrier-downstream-failover">03 · Carrier Downstream Failover (56xx / 99xx / 502)</option>
+                <option value="carrier-rejection">01 · Carrier Compliance Rejection (47xx / 403 / 422)</option>
+                <option value="number-provisioning-conflict">02 · Number Provisioning Conflict (409)</option>
+                <option value="throughput-throttling">04 · Throughput Throttling (429 + Retry-After)</option>
+                <option value="threadpool-starvation">05 · Threadpool Starvation (503 Circuit Breaker)</option>
+                <option value="schema-header-mismatch">06 · Strict Header & Schema Validation (400 / 415)</option>
+                <option value="token-expiration-auth">07 · OAuth Token Expiration & Scope (401 / 403)</option>
+                <option value="webhook-delivery-timeout">08 · Webhook Delivery Timeout (504 Async Ingest)</option>
+                <option value="duplicate-billing-idempotency">09 · Duplicate Billing Prevention (Idempotency-Key)</option>
               </select>
             </label>
             <Button onClick={() => void handleRunDemo()} disabled={demoRunning}>

@@ -21,6 +21,7 @@ from app.api import (
     services,
     audit,
     policies,
+    telecom,
 )
 
 
@@ -62,3 +63,4 @@ app.include_router(simulation.router, prefix="/api")
 app.include_router(services.router, prefix="/api")
 app.include_router(audit.router, prefix="/api")
 app.include_router(policies.router, prefix="/api")
+app.include_router(telecom.router, prefix="/api")

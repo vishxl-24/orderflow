@@ -1,508 +1,814 @@
 import axios from 'axios';
 import { useEffect, useMemo, useState } from 'react';
-import EvidenceRows from '../components/EvidenceRows';
-import { simulationApi } from '../services/api';
-import type { BroadbandScenarioId, BroadbandScenarioRun, BroadbandTimelineEvent } from '../types';
+import {
+  Activity,
+  CheckCircle2,
+  Copy,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  Terminal,
+  Zap,
+} from 'lucide-react';
+import { telecomApi } from '../services/api';
+import type {
+  SRELiveLogIngestResponse,
+  TelecomRuntimeState,
+  TelecomScenario,
+  TelecomScenarioId,
+  TelecomScenarioRun,
+} from '../types';
 import { formatDate } from '../utils';
 
-const stages = [
-  { key: 'created', label: 'ORDER CREATED' },
-  { key: 'payment', label: 'PAYMENT' },
-  { key: 'inventory', label: 'INVENTORY' },
-  { key: 'warehouse', label: 'WAREHOUSE' },
-  { key: 'logistics', label: 'DISPATCH' },
-  { key: 'provisioning', label: 'PROVISIONING' },
-  { key: 'completed', label: 'SERVICE ACTIVE' },
-];
-
-const scenarios: Array<{
-  id: BroadbandScenarioId;
-  title: string;
-  department: string;
-  failureType: string;
-  errorCode: string;
-  description: string;
-  stage: string;
-  impact: string;
-  diagnosis: string;
-  recovery: string;
-  verification: string;
+const CATEGORY_GROUPS: Array<{
+  key: string;
+  label: string;
 }> = [
-  {
-    id: 'payment-timeout',
-    title: 'Broadband Payment Gateway Timeout',
-    department: 'Payments',
-    failureType: 'Payment gateway timeout',
-    errorCode: 'HTTP 504',
-    description: 'The gateway times out after the broadband payment request is submitted.',
-    stage: 'Payment',
-    impact: 'Payment may have been captured even though the response was lost.',
-    diagnosis: 'Reconcile the transaction reference against the simulated payment ledger.',
-    recovery: 'Check the ledger first. Never issue a second charge based only on HTTP 504.',
-    verification: 'Ledger confirms payment and the order advances without a new charge.',
-  },
-  {
-    id: 'router-out-of-stock',
-    title: 'Router Out of Stock at Assigned Warehouse',
-    department: 'Supply Chain',
-    failureType: 'Inventory reservation rejected',
-    errorCode: 'HTTP 409',
-    description: 'The assigned warehouse rejects the router reservation because stock is unavailable.',
-    stage: 'Inventory',
-    impact: 'Router fulfilment is blocked and broadband activation may be delayed.',
-    diagnosis: 'Assigned warehouse inventory is unavailable; check the alternate warehouse response.',
-    recovery: 'Reroute only when the alternate warehouse confirms stock and accepts reservation.',
-    verification: 'Persisted reservation evidence covers the order quantity.',
-  },
-  {
-    id: 'duplicate-order',
-    title: 'Duplicate Broadband Order Submission',
-    department: 'Order Management',
-    failureType: 'Duplicate transaction identifier',
-    errorCode: 'HTTP 409',
-    description: 'A repeated transaction identifier is submitted for the same broadband order.',
-    stage: 'Order Created',
-    impact: 'Duplicate fulfilment or charging could occur without idempotency protection.',
-    diagnosis: 'Compare the transaction identifier with persisted orders before processing.',
-    recovery: 'Block duplicate creation and retain the original order unchanged.',
-    verification: 'Duplicate submission is blocked and the original order remains unchanged.',
-  },
-  {
-    id: 'provisioning-failure',
-    title: 'Broadband Activation / Provisioning Failure',
-    department: 'Network Operations',
-    failureType: 'Provisioning service unavailable',
-    errorCode: 'HTTP 503',
-    description: 'The provisioning service fails to activate the broadband line.',
-    stage: 'Provisioning',
-    impact: 'The customer has not received an active broadband service.',
-    diagnosis: 'Inspect the provisioning response and activation state.',
-    recovery: 'Perform one bounded activation retry; do not claim service is active without evidence.',
-    verification: 'The provisioning observation explicitly reports the service as active.',
-  },
-  {
-    id: 'missing-dispatch-event',
-    title: 'Missing Router Dispatch Event',
-    department: 'Warehouse & Logistics',
-    failureType: 'Dispatch acknowledgement missing',
-    errorCode: 'HTTP 404',
-    description: 'The expected dispatch acknowledgement is absent from warehouse event history.',
-    stage: 'Dispatch',
-    impact: 'The order may be waiting even if the router has already left the warehouse.',
-    diagnosis: 'Check persisted event history before considering a safe republish.',
-    recovery: 'Republish idempotently only when history has no acknowledgement.',
-    verification: 'A persisted dispatch observation confirms the event was processed.',
-  },
-  {
-    id: 'address-serviceability',
-    title: 'Broadband Address and Serviceability Failure',
-    department: 'Serviceability',
-    failureType: 'Address serviceability rejection',
-    errorCode: 'HTTP 422',
-    description: 'The submitted address cannot be validated for broadband service.',
-    stage: 'Address Validation',
-    impact: 'The order cannot proceed until the customer provides a valid service address.',
-    diagnosis: 'Serviceability rejected the submitted address; customer input is required.',
-    recovery: 'Record a correction request and keep the original address unchanged.',
-    verification: 'Correction is pending customer input; the address is not modified automatically.',
-  },
+  { key: 'telecom_carrier', label: '1. Telecom & Carrier' },
+  { key: 'rate_limiting', label: '2. Rate Limit & Spikes' },
+  { key: 'payload_auth_integration', label: '3. Payload, Auth & Portal' },
 ];
-
-const resultStyles: Record<string, string> = {
-  VERIFIED: 'border-emerald-200 bg-emerald-50 text-emerald-800',
-  FAILED: 'border-rose-200 bg-rose-50 text-rose-800',
-  UNKNOWN: 'border-amber-200 bg-amber-50 text-amber-800',
-  PENDING: 'border-sky-200 bg-sky-50 text-sky-800',
-  ESCALATED: 'border-orange-200 bg-orange-50 text-orange-800',
-};
-
-function pretty(value: unknown): string {
-  if (value === undefined || value === null || value === '') return '—';
-  if (typeof value === 'boolean' || typeof value === 'number') return String(value);
-  return typeof value === 'string' ? value.replaceAll('_', ' ') : 'Not recorded';
-}
-
-function stateSummary(state: BroadbandScenarioRun['before_order_state'] | undefined): string {
-  if (!state) return 'Not recorded';
-  return [
-    `Status: ${pretty(state.status)}`,
-    `Stage: ${pretty(state.current_stage)}`,
-    `Business state: ${pretty(state.business_state)}`,
-    state.observed_at ? `Observed: ${formatDate(state.observed_at)}` : '',
-  ].join(' · ');
-}
-
-function pipelineState(
-  stage: string,
-  orderStage: string,
-  events: BroadbandTimelineEvent[],
-): 'complete' | 'failed' | 'current' | 'waiting' {
-  const stageIndex = stages.findIndex((item) => item.key === stage);
-  const currentIndex = stages.findIndex((item) => item.key === orderStage);
-  const stageEvents = events.filter((event) => event.stage === stage);
-  if (stageIndex >= 0 && currentIndex >= 0 && stageIndex < currentIndex) return 'complete';
-  if (stageEvents.some((event) => event.status === 'failure')) return 'failed';
-  if (stageIndex === currentIndex) return 'current';
-  if (stageEvents.some((event) => event.status === 'success')) return 'complete';
-  return 'waiting';
-}
 
 export default function FailureLab() {
-  const [selectedScenario, setSelectedScenario] = useState<BroadbandScenarioId>('payment-timeout');
-  const [paymentLedgerResult, setPaymentLedgerResult] = useState<'captured' | 'not_found' | 'unknown'>('captured');
-  const [run, setRun] = useState<BroadbandScenarioRun | null>(null);
-  const [loadingScenario, setLoadingScenario] = useState<BroadbandScenarioId | null>(null);
+  const [scenarios, setScenarios] = useState<TelecomScenario[]>([]);
+  const [runtimeState, setRuntimeState] = useState<TelecomRuntimeState | null>(null);
+  const [selectedId, setSelectedId] = useState<TelecomScenarioId>('carrier-rejection');
+  const [runsByScenario, setRunsByScenario] = useState<Partial<Record<TelecomScenarioId, TelecomScenarioRun>>>({});
+  const [loading, setLoading] = useState(true);
+  const [runningId, setRunningId] = useState<TelecomScenarioId | null>(null);
+  const [runningAll, setRunningAll] = useState(false);
   const [error, setError] = useState('');
-  const [playbackIndex, setPlaybackIndex] = useState(0);
-  const [autoRun, setAutoRun] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [activeTab, setActiveTab] = useState<'trace' | 'runtime' | 'ingest'>('trace');
 
-  const selected = useMemo(
-    () => scenarios.find((scenario) => scenario.id === (run?.scenario_id || selectedScenario)) || scenarios[0],
-    [run?.scenario_id, selectedScenario],
-  );
-  const visibleEvents = run?.timeline.slice(0, playbackIndex) || [];
-  const beforeState = run?.before_order_state;
-  const afterState = run?.after_order_state;
+  // Interactive scenario parameters
+  const [retryAfterSeconds, setRetryAfterSeconds] = useState(2);
+  const [failureRate60s, setFailureRate60s] = useState(0.14);
+  const [errorRate10s, setErrorRate10s] = useState(0.65);
+  const [rawPhone, setRawPhone] = useState('(415) 555-0199');
+  const [npaNxx, setNpaNxx] = useState('415-555');
+  const [maskedDest, setMaskedDest] = useState('+1415555****');
+
+  // Pre-flight tester state
+  const [preflightResult, setPreflightResult] = useState<Record<string, unknown> | null>(null);
+
+  // Custom SRE log ingestion state
+  const [logHttpStatus, setLogHttpStatus] = useState<number>(429);
+  const [logProviderCode, setLogProviderCode] = useState<string>('429');
+  const [logEndpoint, setLogEndpoint] = useState<string>('/api/v2/users/SUB-ACCT-001/messages');
+  const [logRetryAfter, setLogRetryAfter] = useState<string>('3');
+  const [logIngestResult, setLogIngestResult] = useState<SRELiveLogIngestResponse | null>(null);
 
   useEffect(() => {
-    if (!autoRun || !run) return undefined;
-    if (playbackIndex >= run.timeline.length) {
-      const timer = window.setTimeout(() => setAutoRun(false), 0);
-      return () => window.clearTimeout(timer);
-    }
-    const timer = window.setTimeout(() => setPlaybackIndex((index) => index + 1), 420);
-    return () => window.clearTimeout(timer);
-  }, [autoRun, playbackIndex, run]);
-
-  async function triggerScenario(scenarioId: BroadbandScenarioId) {
-    setSelectedScenario(scenarioId);
-    setLoadingScenario(scenarioId);
-    setError('');
-    setAutoRun(false);
-    setRun(null);
-    setPlaybackIndex(0);
-    try {
-      const result = await simulationApi.runBroadbandScenario({
-        scenario_id: scenarioId,
-        payment_ledger_result: paymentLedgerResult,
+    let cancelled = false;
+    telecomApi.getScenarios()
+      .then(data => {
+        if (cancelled) return;
+        setScenarios(data.scenarios);
+        setRuntimeState(data.runtime_state);
+        if (data.scenarios.length > 0) {
+          setSelectedId(prev => data.scenarios.some(s => s.id === prev) ? prev : data.scenarios[0].id);
+        }
+        setError('');
+      })
+      .catch(err => {
+        if (cancelled) return;
+        setError(axios.isAxiosError(err) ? err.message : 'Failed to load Telecom SRE scenarios.');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
       });
-      setRun(result);
-      setPlaybackIndex(Math.min(result.timeline.length, 1));
-      setAutoRun(true);
-    } catch (requestError) {
-      if (axios.isAxiosError(requestError)) {
-        const detail = requestError.response?.data?.detail;
-        setError(
-          typeof detail === 'string'
-            ? detail
-            : detail?.message || requestError.message || 'The broadband simulation failed.',
-        );
-      } else {
-        setError(requestError instanceof Error ? requestError.message : 'The broadband simulation failed.');
-      }
-    } finally {
-      setLoadingScenario(null);
-    }
-  }
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  async function autoRunDemo() {
-    if (run) {
-      setPlaybackIndex(0);
-      setAutoRun(true);
-      return;
-    }
-    await triggerScenario(selectedScenario);
-  }
+  const selectedScenario = useMemo(
+    () => scenarios.find(s => s.id === selectedId) || scenarios[0] || null,
+    [scenarios, selectedId],
+  );
+  const currentRun = runsByScenario[selectedId] || null;
 
-  function runNextStep() {
-    if (!run) return;
-    setAutoRun(false);
-    setPlaybackIndex((index) => Math.min(index + 1, run.timeline.length));
-  }
-
-  function resetDemo() {
-    setAutoRun(false);
-    setPlaybackIndex(0);
-    setRun(null);
+  async function triggerScenario(scenarioId: TelecomScenarioId) {
+    setSelectedId(scenarioId);
+    setRunningId(scenarioId);
     setError('');
+    try {
+      const res = await telecomApi.runScenario({
+        scenario_id: scenarioId,
+        retry_after_seconds: retryAfterSeconds,
+        failure_rate_60s: failureRate60s,
+        error_rate_10s: errorRate10s,
+        raw_phone: rawPhone,
+        npa_nxx: npaNxx,
+        destination_number_masked: maskedDest,
+      });
+      setRunsByScenario(prev => ({ ...prev, [scenarioId]: res }));
+      setRuntimeState(res.runtime_state);
+      setActiveTab('trace');
+    } catch (err) {
+      setError(axios.isAxiosError(err) ? (err.response?.data?.detail || err.message) : 'Scenario execution failed.');
+    } finally {
+      setRunningId(null);
+    }
+  }
+
+  async function runAllScenarios() {
+    setRunningAll(true);
+    setError('');
+    try {
+      for (const sc of scenarios) {
+        const res = await telecomApi.runScenario({
+          scenario_id: sc.id,
+          retry_after_seconds: retryAfterSeconds,
+          failure_rate_60s: failureRate60s,
+          error_rate_10s: errorRate10s,
+          raw_phone: rawPhone,
+          npa_nxx: npaNxx,
+          destination_number_masked: maskedDest,
+        });
+        setRunsByScenario(prev => ({ ...prev, [sc.id]: res }));
+        setRuntimeState(res.runtime_state);
+      }
+    } catch (err) {
+      setError(axios.isAxiosError(err) ? err.message : 'Batch SRE run failed.');
+    } finally {
+      setRunningAll(false);
+    }
+  }
+
+  async function handleResetRuntime() {
+    try {
+      const fresh = await telecomApi.resetRuntime();
+      setRuntimeState(fresh);
+      setRunsByScenario({});
+      setPreflightResult(null);
+      setLogIngestResult(null);
+    } catch {
+      setError('Unable to reset runtime state.');
+    }
+  }
+
+  async function handlePreflightTest() {
+    try {
+      const res = await telecomApi.preflightCheck({
+        destination: rawPhone,
+        campaign_id: 'CMP-10DLC-ACTIVE',
+        headers: { 'Content-Type': 'text/plain' },
+        text: 'Telecom SRE pre-flight verification probe',
+      });
+      setPreflightResult(res);
+      setRuntimeState(res.runtime_state);
+    } catch {
+      setError('Pre-flight check failed.');
+    }
+  }
+
+  async function handleCustomLogIngest() {
+    try {
+      const res = await telecomApi.ingestLog({
+        http_status: logHttpStatus,
+        provider_error_code: logProviderCode,
+        endpoint: logEndpoint,
+        method: 'POST',
+        sub_account_id: 'SUB-ACCT-001',
+        destination_number_masked: maskedDest,
+        headers: {
+          'Retry-After': logRetryAfter,
+          'X-Request-Id': 'req-live-sre-01',
+        },
+        failure_rate_60s: failureRate60s,
+        error_rate_10s: errorRate10s,
+        npa_nxx: npaNxx,
+        payload: { to: rawPhone },
+      });
+      setLogIngestResult(res);
+      setRuntimeState(res.runtime_state);
+    } catch {
+      setError('Custom log ingest failed.');
+    }
+  }
+
+  function copyJson(obj: unknown) {
+    void navigator.clipboard.writeText(JSON.stringify(obj, null, 2));
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1800);
   }
 
   return (
-    <div className="space-y-6">
-      <header className="flex flex-col gap-3 border-b border-slate-200 pb-5 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-700">OrderFlow Sentinel · Synthetic demo</p>
-          <h1 className="mt-2 text-2xl font-bold text-slate-900">Broadband Failure Lab</h1>
-          <p className="mt-1 max-w-3xl text-sm text-slate-600">
-            Trigger a persisted broadband failure, then follow diagnosis, policy-controlled recovery, and business verification.
-          </p>
-        </div>
-        <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
-          Simulator data only · no carrier, payment, or warehouse is connected
-        </div>
-      </header>
-
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-        {scenarios.map((scenario, index) => (
-          <article
-            key={scenario.id}
-            className={`flex flex-col rounded-xl border bg-white p-5 shadow-sm transition ${
-              selectedScenario === scenario.id ? 'border-purple-300 ring-1 ring-purple-100' : 'border-slate-200'
-            }`}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <span className="rounded-md bg-purple-50 px-2 py-1 text-xs font-bold tracking-wide text-purple-800">
-                FAILURE {String(index + 1).padStart(2, '0')}
-              </span>
-              <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600">
-                {scenario.department}
-              </span>
-            </div>
-            <h2 className="mt-4 text-base font-semibold leading-6 text-slate-900">{scenario.title}</h2>
-            <p className="mt-2 min-h-12 text-sm leading-5 text-slate-600">{scenario.description}</p>
-            <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3 text-xs">
-              <span className="font-medium text-slate-500">FAILURE STAGE</span>
-              <span className="font-semibold text-slate-800">{scenario.stage}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedScenario(scenario.id);
-                setRun(null);
-                setAutoRun(false);
-                setPlaybackIndex(0);
-              }}
-              className="mt-4 self-start text-xs font-semibold text-purple-700 hover:text-purple-900"
-            >
-              PREVIEW SCENARIO
-            </button>
-            <button
-              type="button"
-              onClick={() => void triggerScenario(scenario.id)}
-              disabled={loadingScenario !== null}
-              className="mt-5 w-full rounded-lg bg-purple-700 px-4 py-3 text-xs font-bold tracking-wide text-white transition hover:bg-purple-800 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {loadingScenario === scenario.id ? 'RUNNING SIMULATION…' : 'TRIGGER FAILURE'}
-            </button>
-          </article>
-        ))}
-      </div>
-
-      <section className="rounded-xl border border-purple-100 bg-purple-50/50 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-wide text-purple-700">Selected scenario preview</p>
-            <h2 className="mt-1 text-base font-semibold text-slate-900">{selected.title}</h2>
-          </div>
-          <span className="rounded-full bg-white px-3 py-1 text-xs font-medium text-slate-600">{selected.department} · {selected.stage}</span>
-        </div>
-        <div className="mt-4 grid gap-3 text-xs sm:grid-cols-2 xl:grid-cols-3">
-          <p><span className="font-semibold text-slate-700">Failure / response:</span> {selected.failureType} · {selected.errorCode}</p>
-          <p><span className="font-semibold text-slate-700">Expected failure behavior:</span> {selected.description}</p>
-          <p><span className="font-semibold text-slate-700">Potential business impact:</span> {selected.impact}</p>
-          <p><span className="font-semibold text-slate-700">Expected diagnosis:</span> {selected.diagnosis}</p>
-          <p><span className="font-semibold text-slate-700">Proposed recovery policy:</span> {selected.recovery}</p>
-          <p><span className="font-semibold text-slate-700">Expected verification:</span> {selected.verification}</p>
-        </div>
-      </section>
-
-      <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+    <div className="min-h-screen bg-[#070b14] text-slate-100">
+      {/* Top Bar */}
+      <header className="border-b border-slate-800/90 bg-[#0a0f1c]/90 px-6 py-4 backdrop-blur">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <h2 className="text-lg font-semibold text-slate-900">Live execution</h2>
-            <p className="mt-1 text-sm text-slate-500">
-              Backend records are persisted first; controls play through returned event history. Reset clears playback only; persisted records remain for audit.
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-blue-500/40 bg-blue-500/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-blue-400">
+                <span className="h-1.5 w-1.5 rounded-full bg-blue-400 animate-pulse" />
+                Automated Telecom & API SRE Agent
+              </span>
+              {runtimeState && (
+                <span className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-[11px] text-slate-300">
+                  Active Route: <strong className="text-emerald-400">{runtimeState.active_carrier}</strong> · CB: <strong className={runtimeState.circuit_breaker.state === 'OPEN' ? 'text-amber-400' : 'text-emerald-400'}>{runtimeState.circuit_breaker.state}</strong>
+                </span>
+              )}
+            </div>
+            <h1 className="mt-1.5 text-xl font-bold tracking-tight text-white">
+              Bandwidth & Telecom API Failure Resolution Console
+            </h1>
+            <p className="mt-0.5 text-xs text-slate-400">
+              Ingest production API error logs, classify root causes across 3 error domains, trigger automated remediation tools, and emit strict SRE status JSON.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <label className="flex items-center gap-2 text-xs text-slate-600">
-              Simulated ledger
-              <select
-                value={paymentLedgerResult}
-                onChange={(event) => setPaymentLedgerResult(event.target.value as typeof paymentLedgerResult)}
-                className="rounded-lg border border-slate-200 bg-white px-2 py-2 text-xs text-slate-700"
-              >
-                <option value="captured">CAPTURED</option>
-                <option value="not_found">NOT FOUND</option>
-                <option value="unknown">UNKNOWN</option>
-              </select>
-            </label>
-            <button type="button" onClick={() => void autoRunDemo()} disabled={loadingScenario !== null} className="rounded-lg bg-purple-700 px-3 py-2 text-xs font-bold text-white hover:bg-purple-800 disabled:opacity-50">
-              AUTO RUN
+            <button
+              type="button"
+              onClick={() => void runAllScenarios()}
+              disabled={runningAll || loading || scenarios.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white shadow-[0_0_20px_rgba(37,99,235,0.35)] transition hover:bg-blue-500 disabled:opacity-50"
+            >
+              <Zap className="h-3.5 w-3.5" />
+              {runningAll ? 'Running All 9...' : 'Verify All 9 Use Cases'}
             </button>
-            <button type="button" onClick={runNextStep} disabled={!run || playbackIndex >= (run?.timeline.length || 0)} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
-              RUN NEXT STEP
-            </button>
-            <button type="button" onClick={() => setAutoRun(false)} disabled={!autoRun} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
-              PAUSE
-            </button>
-            <button type="button" onClick={resetDemo} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-              RESET DEMO
+            <button
+              type="button"
+              onClick={() => void handleResetRuntime()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 hover:border-slate-600 hover:bg-slate-800"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset Runtime
             </button>
           </div>
         </div>
+      </header>
 
-        {error && (
-          <div role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
-            {error}
-          </div>
-        )}
+      {error && (
+        <div role="alert" className="mx-6 mt-4 rounded-xl border border-rose-500/40 bg-rose-950/50 px-4 py-3 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
 
-        {!run && !loadingScenario && !error && (
-          <div className="mt-5 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-8 text-center text-sm text-slate-500">
-            Choose one of the six failure cards to create a persisted order and start the real simulation workflow.
+      {/* Main Split Console: Photo-inspired Left Use-Case Rail + Right Workspace */}
+      <div className="grid gap-6 p-6 lg:grid-cols-[290px_minmax(0,1fr)]">
+        {/* LEFT RAIL — Modeled after the uploaded screenshot */}
+        <aside className="rounded-2xl border border-slate-800/90 bg-[#0b101d] p-4 shadow-xl self-start">
+          <div className="mb-4 flex items-center justify-between px-1">
+            <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-400">
+              9 CORE USE CASES
+            </span>
+            <span className="text-[10px] font-medium text-slate-500">
+              {Object.keys(runsByScenario).length}/9 Verified
+            </span>
           </div>
-        )}
-        {loadingScenario && (
-          <div className="mt-5 flex items-center gap-3 rounded-lg bg-purple-50 p-4 text-sm text-purple-900">
-            <span className="h-4 w-4 animate-spin rounded-full border-2 border-purple-700 border-t-transparent" />
-            Creating the order, injecting the failure, diagnosing, applying policy, and verifying business evidence…
-          </div>
-        )}
 
-        {run && (
-          <div className="mt-5 space-y-5">
-            <div className="grid gap-3 rounded-lg bg-slate-50 p-4 sm:grid-cols-2 xl:grid-cols-4">
-              <div><p className="text-xs font-medium uppercase text-slate-500">Order</p><p className="mt-1 text-sm font-semibold text-slate-900">{run.order.order_number}</p><p className="break-all text-[11px] text-slate-500">{run.order.id}</p></div>
-              <div><p className="text-xs font-medium uppercase text-slate-500">Incident</p><p className="mt-1 text-sm font-semibold text-slate-900">{run.incident.incident_number}</p><p className="break-all text-[11px] text-slate-500">{run.incident.id}</p></div>
-              <div><p className="text-xs font-medium uppercase text-slate-500">Current state</p><p className="mt-1 text-sm font-semibold capitalize text-slate-900">{run.order.status.replaceAll('_', ' ')}</p><p className="text-xs capitalize text-slate-500">Stage: {run.order.current_stage.replaceAll('_', ' ')}</p></div>
-              <div><p className="text-xs font-medium uppercase text-slate-500">Persisted records</p><p className="mt-1 text-sm font-semibold text-slate-900">{run.timeline.length} events · {run.audit.length} audit entries</p><p className="text-xs text-slate-500">Incident created {formatDate(run.incident.created_at)}</p></div>
+          {loading ? (
+            <div className="space-y-2">
+              {Array.from({ length: 9 }).map((_, idx) => (
+                <div key={idx} className="h-11 animate-pulse rounded-xl bg-slate-800/50" />
+              ))}
             </div>
-
-            <div>
-              <div className="mb-3 flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-slate-800">Order lifecycle</h3>
-                <span className="text-xs text-slate-500">Actual stage: {run.order.current_stage.replaceAll('_', ' ')}</span>
-              </div>
-              <ol className="grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-7">
-                {stages.map((stage, index) => {
-                  const state = pipelineState(stage.key, run.order.current_stage, run.timeline);
-                  const colors = {
-                    complete: 'border-emerald-200 bg-emerald-50 text-emerald-800',
-                    failed: 'border-rose-300 bg-rose-50 text-rose-800',
-                    current: 'border-purple-300 bg-purple-50 text-purple-800',
-                    waiting: 'border-slate-200 bg-white text-slate-500',
-                  };
-                  return (
-                    <li key={stage.key} className={`rounded-lg border p-3 ${colors[state]}`}>
-                      <p className="text-[10px] font-bold tracking-wide">0{index + 1} · {state.toUpperCase()}</p>
-                      <p className="mt-1 text-xs font-semibold">{stage.label}</p>
-                    </li>
-                  );
-                })}
-              </ol>
-              {run.scenario_id === 'payment-timeout' && (
-                <div className="mt-3 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
-                  {run.verification.status === 'VERIFIED'
-                    ? `Duplicate charge prevention confirmed: ${pretty(run.recovery_evidence.find((item) => item.label === 'Idempotency verification')?.value)}. Order continues at ${run.order.current_stage === 'inventory' ? 'READY_FOR_FULFILMENT' : run.order.current_stage.toUpperCase()} (persisted stage: ${run.order.current_stage}).`
-                    : `No payment retry was authorized. Verification is ${run.verification.status}; order state is ${run.order.status}.`}
-                </div>
-              )}
+          ) : (
+            <div className="space-y-4">
+              {CATEGORY_GROUPS.map(group => {
+                const items = scenarios.filter(s => s.category_key === group.key);
+                return (
+                  <div key={group.key}>
+                    <p className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+                      {group.label}
+                    </p>
+                    <div className="space-y-1.5">
+                      {items.map(item => {
+                        const isSelected = selectedId === item.id;
+                        const hasRun = Boolean(runsByScenario[item.id]);
+                        const pillLabel = isSelected ? 'Live' : hasRun ? 'Done' : 'Next';
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => setSelectedId(item.id)}
+                            className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition-all ${
+                              isSelected
+                                ? 'border-blue-500/80 bg-blue-950/45 text-white shadow-[0_0_24px_rgba(37,99,235,0.22)]'
+                                : 'border-transparent bg-transparent text-slate-300 hover:border-slate-800 hover:bg-slate-900/60'
+                            }`}
+                          >
+                            <span className="truncate text-[13px] font-medium">
+                              <span className={isSelected ? 'text-blue-300 font-semibold' : 'text-slate-400'}>
+                                {item.code}
+                              </span>
+                              <span className="mx-1.5 text-slate-600">·</span>
+                              {item.short_label}
+                            </span>
+                            <span
+                              className={`flex-shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                                isSelected
+                                  ? 'bg-blue-600 text-white shadow-[0_0_12px_rgba(37,99,235,0.6)]'
+                                  : hasRun
+                                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                    : 'bg-[#131a2b] text-slate-400 border border-slate-800'
+                              }`}
+                            >
+                              {pillLabel}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
+          )}
+        </aside>
 
-            <div className="grid gap-4 xl:grid-cols-2">
-              <section className="rounded-lg border border-slate-200 p-4">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-slate-900">Execution timeline</h3>
-                  <span className="text-xs text-slate-500">{visibleEvents.length} / {run.timeline.length} operations</span>
+        {/* RIGHT WORKSPACE */}
+        <div className="space-y-5 min-w-0">
+          {selectedScenario && (
+            <>
+              {/* Use Case Specification & Trigger Card */}
+              <section className="rounded-2xl border border-slate-800/90 bg-[#0d1322] p-5 shadow-xl">
+                <div className="flex flex-col gap-4 border-b border-slate-800/80 pb-4 xl:flex-row xl:items-start xl:justify-between">
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-md border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-blue-300">
+                        USE CASE {selectedScenario.code}
+                      </span>
+                      <span className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-slate-300">
+                        {selectedScenario.category}
+                      </span>
+                      <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300">
+                        {selectedScenario.error_code}
+                      </span>
+                    </div>
+                    <h2 className="text-lg font-bold text-white">{selectedScenario.name}</h2>
+                    <p className="max-w-3xl text-xs leading-relaxed text-slate-300">
+                      {selectedScenario.description}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-shrink-0 flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void triggerScenario(selectedScenario.id)}
+                      disabled={runningId !== null}
+                      className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-bold tracking-wide text-white shadow-[0_0_24px_rgba(37,99,235,0.4)] transition hover:bg-blue-500 disabled:opacity-50"
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                      {runningId === selectedScenario.id ? 'Executing SRE Tool...' : 'Trigger Error & Auto-Resolve'}
+                    </button>
+                  </div>
                 </div>
-                <div className="mt-4 max-h-[34rem] space-y-3 overflow-y-auto pr-1">
-                  {visibleEvents.map((event) => (
-                    <article key={event.id} className="rounded-lg border border-slate-200 p-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <p className="text-sm font-semibold text-slate-900">{event.event_type.replaceAll('_', ' ')}</p>
-                        <span className={`rounded-full px-2 py-1 text-[10px] font-bold uppercase ${
-                          event.status === 'success' ? 'bg-emerald-100 text-emerald-800' :
-                          event.status === 'failure' ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-800'
-                        }`}>{event.status}</span>
-                      </div>
-                      <p className="mt-1 text-xs text-slate-500">{formatDate(event.created_at)} · {event.service} · {event.stage}</p>
-                      <p className="mt-2 text-sm text-slate-700">{event.description}</p>
-                      <p className="mt-2 text-xs font-medium text-slate-600">
-                        Actual response: {event.http_status ? `HTTP ${event.http_status}` : event.status.toUpperCase()}
-                        {event.response_time_ms !== null ? ` · ${event.response_time_ms} ms` : ''}
-                      </p>
-                      {event.evidence.length > 0 && (
-                        <details className="mt-2">
-                          <summary className="cursor-pointer text-xs font-medium text-purple-700">Stage evidence</summary>
-                          <div className="mt-2 rounded bg-slate-50 px-3">
-                            <EvidenceRows items={event.evidence} />
-                          </div>
-                        </details>
+
+                {/* Resolution Blueprint + Contextual Simulator Controls */}
+                <div className="mt-4 grid gap-4 md:grid-cols-2">
+                  <div className="rounded-xl border border-slate-800 bg-[#090e1a] p-3.5 space-y-2">
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-blue-400">
+                      Automated Resolution Architecture
+                    </p>
+                    <p className="text-sm font-semibold text-white">{selectedScenario.resolution_name}</p>
+                    <p className="text-xs text-slate-400">{selectedScenario.expected_diagnosis}</p>
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
+                      <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-emerald-300">
+                        {selectedScenario.sre_tool}
+                      </span>
+                      <span className="rounded bg-slate-800 px-2 py-0.5 text-slate-300">
+                        Policy: {selectedScenario.recovery_policy}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-800 bg-[#090e1a] p-3.5 space-y-2.5">
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400">
+                      Live Failure Parameters
+                    </p>
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      {selectedScenario.id === 'carrier-rejection' && (
+                        <label className="col-span-2 block">
+                          <span className="text-[11px] text-slate-400">Destination Number (masked)</span>
+                          <input
+                            value={maskedDest}
+                            onChange={e => setMaskedDest(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          />
+                        </label>
                       )}
-                    </article>
-                  ))}
-                  {visibleEvents.length === 0 && <p className="text-sm text-slate-500">No operation has been played yet.</p>}
+                      {selectedScenario.id === 'number-provisioning-conflict' && (
+                        <label className="col-span-2 block">
+                          <span className="text-[11px] text-slate-400">Target Area Code / NPA-NXX</span>
+                          <select
+                            value={npaNxx}
+                            onChange={e => setNpaNxx(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          >
+                            <option value="415-555">415-555 (San Francisco)</option>
+                            <option value="212-555">212-555 (New York)</option>
+                            <option value="312-555">312-555 (Chicago)</option>
+                          </select>
+                        </label>
+                      )}
+                      {selectedScenario.id === 'throughput-throttling' && (
+                        <label className="col-span-2 block">
+                          <span className="text-[11px] text-slate-400">Retry-After Header (seconds) + 250ms Jitter</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={60}
+                            value={retryAfterSeconds}
+                            onChange={e => setRetryAfterSeconds(Number(e.target.value))}
+                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          />
+                        </label>
+                      )}
+                      {(selectedScenario.id === 'carrier-downstream-failover' || selectedScenario.id === 'threadpool-starvation') && (
+                        <>
+                          <label className="block">
+                            <span className="text-[11px] text-slate-400">60s Failure Rate</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min={0}
+                              max={1}
+                              value={failureRate60s}
+                              onChange={e => setFailureRate60s(Number(e.target.value))}
+                              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="text-[11px] text-slate-400">10s CB Error Rate</span>
+                            <input
+                              type="number"
+                              step="0.05"
+                              min={0}
+                              max={1}
+                              value={errorRate10s}
+                              onChange={e => setErrorRate10s(Number(e.target.value))}
+                              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                            />
+                          </label>
+                        </>
+                      )}
+                      {selectedScenario.id === 'schema-header-mismatch' && (
+                        <label className="col-span-2 block">
+                          <span className="text-[11px] text-slate-400">Unnormalized Phone Input</span>
+                          <input
+                            value={rawPhone}
+                            onChange={e => setRawPhone(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          />
+                        </label>
+                      )}
+                      {!['carrier-rejection', 'number-provisioning-conflict', 'throughput-throttling', 'carrier-downstream-failover', 'threadpool-starvation', 'schema-header-mismatch'].includes(selectedScenario.id) && (
+                        <div className="col-span-2 text-xs text-slate-400">
+                          <p>Service: <span className="font-mono text-slate-200">{selectedScenario.service}</span></p>
+                          <p className="mt-1">Verification: {selectedScenario.verification_condition}</p>
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 </div>
               </section>
 
-              <div className="space-y-4">
-                <section className="rounded-lg border border-indigo-200 bg-indigo-50/50 p-4">
-                  <h3 className="text-sm font-semibold text-slate-900">Diagnosis · {run.diagnosis.is_llm_generated ? 'AI explanation' : 'Deterministic rule'}</h3>
-                  <dl className="mt-3 space-y-2 text-sm">
-                    <div><dt className="text-xs font-medium uppercase text-slate-500">Detected failure</dt><dd className="mt-1 text-slate-800">{run.incident.failure_type.replaceAll('_', ' ')} · HTTP {run.incident.http_status_code || '—'}</dd></div>
-                    <div><dt className="text-xs font-medium uppercase text-slate-500">{run.diagnosis.cause_status === 'confirmed' ? 'Confirmed cause' : 'Probable cause'}</dt><dd className="mt-1 text-slate-800">{run.diagnosis.root_cause}</dd></div>
-                    <div><dt className="text-xs font-medium uppercase text-slate-500">Diagnosis confidence</dt><dd className="mt-1 text-slate-700">{run.diagnosis.cause_status || 'Not classified'}{run.diagnosis.confidence !== null ? ` · ${Math.round(run.diagnosis.confidence * 100)}%` : ''}</dd></div>
-                    <div><dt className="text-xs font-medium uppercase text-slate-500">Explanation</dt><dd className="mt-1 text-slate-700">{run.diagnosis.explanation || run.incident.root_cause}</dd></div>
-                    <div><dt className="text-xs font-medium uppercase text-slate-500">Recovery strategy</dt><dd className="mt-1 text-slate-700">{run.diagnosis.recommended_action}</dd></div>
-                  </dl>
-                  <div className="mt-4 border-t border-indigo-100 pt-3">
-                    <h4 className="mb-1 text-xs font-semibold uppercase text-slate-500">Diagnostic evidence · observed</h4>
-                    <EvidenceRows items={run.diagnostic_evidence} />
-                  </div>
-                </section>
+              {/* Sub-navigation Tabs */}
+              <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('trace')}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    activeTab === 'trace'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  SRE JSON Output & Execution Trace
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('runtime')}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    activeTab === 'runtime'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Live Infrastructure & Pre-Flight Tester
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('ingest')}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    activeTab === 'ingest'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Custom API Error Log Ingest
+                </button>
+              </div>
 
-                <section className="rounded-lg border border-slate-200 p-4">
-                  <h3 className="text-sm font-semibold text-slate-900">Automatic recovery & business verification</h3>
-                  <dl className="mt-3 space-y-2 text-sm">
-                    <div><dt className="text-xs font-medium uppercase text-slate-500">Policy</dt><dd className="mt-1 text-slate-700">{run.recovery_action?.policy_name || run.incident.recovery_policy || 'No recovery action was eligible'}</dd></div>
-                    <div><dt className="text-xs font-medium uppercase text-slate-500">Action and result</dt><dd className="mt-1 text-slate-700">{run.recovery_action ? `${run.recovery_action.action_type.replaceAll('_', ' ')} · ${run.recovery_action.status}` : 'No action executed'}</dd><dd className="mt-1 text-xs text-slate-600">{run.recovery_action?.result || run.recovery_action?.error || 'No recovery result recorded.'}</dd></div>
-                    <div><dt className="text-xs font-medium uppercase text-slate-500">Expected business condition</dt><dd className="mt-1 text-xs text-slate-700">{run.verification.expected_business_condition || 'Not recorded'}</dd></div>
-                  </dl>
-                  <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                    <div className="rounded-md bg-slate-50 p-3"><p className="text-[10px] font-bold uppercase text-slate-500">Before recovery</p><p className="mt-1 text-xs text-slate-700">{stateSummary(beforeState)}</p></div>
-                    <div className="rounded-md bg-slate-50 p-3"><p className="text-[10px] font-bold uppercase text-slate-500">After recovery</p><p className="mt-1 text-xs text-slate-700">{stateSummary(afterState)}</p></div>
-                  </div>
-                  <div className={`mt-3 rounded-lg border p-3 ${resultStyles[run.verification.status] || resultStyles.UNKNOWN}`}>
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-sm font-bold">{run.verification.status}</p>
-                      <p className="text-[10px]">{formatDate(run.verification.verified_at)}</p>
+              {activeTab === 'trace' && (
+                <>
+                  {!currentRun ? (
+                    <div className="rounded-2xl border border-dashed border-slate-800 bg-[#0b101d] p-10 text-center">
+                      <ShieldAlert className="mx-auto h-8 w-8 text-blue-400/80" />
+                      <p className="mt-3 text-sm font-medium text-slate-200">
+                        Ready to simulate <span className="text-blue-400">{selectedScenario.name}</span>
+                      </p>
+                      <p className="mt-1 text-xs text-slate-400">
+                        Click <strong>Trigger Error & Auto-Resolve</strong> above to run diagnosis, policy evaluation, automated SRE remediation, and strict JSON output.
+                      </p>
                     </div>
-                    <p className="mt-1 text-sm">{run.verification.message}</p>
-                    <div className="mt-2 border-t border-slate-200/70 pt-2">
-                      <h4 className="mb-1 text-xs font-semibold">Recovery evidence · action and verification</h4>
-                      <EvidenceRows items={run.recovery_evidence} />
-                    </div>
-                  </div>
-                </section>
-              </div>
-            </div>
+                  ) : (
+                    <div className="space-y-5">
+                      {/* Strict SRE JSON Output Card */}
+                      <section className="rounded-2xl border border-blue-500/40 bg-[#0a1120] p-5 shadow-[0_0_30px_rgba(37,99,235,0.1)]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Terminal className="h-4 w-4 text-blue-400" />
+                            <h3 className="text-sm font-bold text-white">Strict SRE Agent JSON Output</h3>
+                            <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300 border border-emerald-500/30">
+                              {currentRun.verification.status}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => copyJson(currentRun.sre_output)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800"
+                          >
+                            <Copy className="h-3 w-3" />
+                            {copied ? 'Copied!' : 'Copy JSON'}
+                          </button>
+                        </div>
 
-            <section className="rounded-lg border border-slate-200 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold text-slate-900">Scenario expectation</h3>
-                <span className="text-xs text-slate-500">{selected.department} · {selected.stage}</span>
-              </div>
-              <div className="mt-3 grid gap-3 text-xs sm:grid-cols-2 xl:grid-cols-4">
-                <p><span className="font-semibold text-slate-700">Business impact:</span> {selected.impact}</p>
-                <p><span className="font-semibold text-slate-700">Expected diagnosis:</span> {selected.diagnosis}</p>
-                <p><span className="font-semibold text-slate-700">Proposed recovery:</span> {selected.recovery}</p>
-                <p><span className="font-semibold text-slate-700">Verification condition:</span> {selected.verification}</p>
-              </div>
-              <div className="mt-4 border-t border-slate-100 pt-3">
-                <h4 className="text-xs font-semibold text-slate-700">Persisted audit history</h4>
-                <ul className="mt-2 space-y-1">
-                  {run.audit.map((record) => (
-                    <li key={record.id} className="text-xs text-slate-600">
-                      <span className="font-medium">{record.action.replaceAll('_', ' ')}</span> · {record.description} · {formatDate(record.created_at)}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            </section>
-          </div>
-        )}
-      </section>
+                        <pre className="mt-3 overflow-x-auto rounded-xl border border-slate-800 bg-[#060911] p-4 font-mono text-xs leading-relaxed text-blue-200">
+                          {JSON.stringify(currentRun.sre_output, null, 2)}
+                        </pre>
+
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/60 px-3.5 py-2.5 text-xs">
+                          <span className="text-slate-300">
+                            <strong className="text-white">Customer-Facing UI Status:</strong>{' '}
+                            {currentRun.sre_output.customer_facing_message}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-400">
+                            {currentRun.order.order_number} · {currentRun.incident.incident_number}
+                          </span>
+                        </div>
+                      </section>
+
+                      {/* Before/After & Evidence Split */}
+                      <div className="grid gap-5 xl:grid-cols-2">
+                        <section className="rounded-2xl border border-slate-800 bg-[#0d1322] p-5">
+                          <h3 className="text-sm font-semibold text-white">Diagnostic & Remediation Evidence</h3>
+                          <div className="mt-3 grid grid-cols-2 gap-3">
+                            <div className="rounded-xl border border-slate-800 bg-[#090e1a] p-3">
+                              <p className="text-[10px] font-bold uppercase text-slate-500">Before Remediation</p>
+                              <p className="mt-1 text-xs text-slate-300">
+                                Stage: {currentRun.before_order_state.current_stage} · Carrier: {currentRun.before_order_state.active_carrier}
+                              </p>
+                            </div>
+                            <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-3">
+                              <p className="text-[10px] font-bold uppercase text-emerald-400">After Verification</p>
+                              <p className="mt-1 text-xs text-emerald-200">
+                                Stage: {currentRun.after_order_state.current_stage} · Carrier: {currentRun.after_order_state.active_carrier}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="mt-4 space-y-3">
+                            <div>
+                              <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                                Diagnostic Telemetry
+                              </p>
+                              <dl className="mt-1.5 divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-[#090e1a] px-3">
+                                {currentRun.diagnostic_evidence.map((ev, i) => (
+                                  <div key={i} className="flex items-center justify-between gap-3 py-2 text-xs">
+                                    <dt className="text-slate-400">{ev.label}</dt>
+                                    <dd className="font-mono text-slate-200 text-right">{String(ev.value)}</dd>
+                                  </div>
+                                ))}
+                              </dl>
+                            </div>
+
+                            <div>
+                              <p className="text-[11px] font-semibold uppercase tracking-wide text-blue-400">
+                                Automated Tool Execution
+                              </p>
+                              <dl className="mt-1.5 divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-[#090e1a] px-3">
+                                {currentRun.recovery_evidence.map((ev, i) => (
+                                  <div key={i} className="flex items-center justify-between gap-3 py-2 text-xs">
+                                    <dt className="text-slate-400">{ev.label}</dt>
+                                    <dd className="font-mono text-emerald-300 text-right break-all">{String(ev.value)}</dd>
+                                  </div>
+                                ))}
+                              </dl>
+                            </div>
+                          </div>
+                        </section>
+
+                        <section className="rounded-2xl border border-slate-800 bg-[#0d1322] p-5">
+                          <div className="flex items-center justify-between">
+                            <h3 className="text-sm font-semibold text-white">Persisted Event & Audit Timeline</h3>
+                            <span className="text-xs text-slate-400">
+                              {currentRun.timeline.length} events · {currentRun.audit.length} audits
+                            </span>
+                          </div>
+                          <div className="mt-3 max-h-[28rem] space-y-2.5 overflow-y-auto pr-1">
+                            {currentRun.timeline.map(ev => (
+                              <div key={ev.id} className="rounded-xl border border-slate-800 bg-[#090e1a] p-3">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-semibold text-slate-200">
+                                    {ev.event_type.replaceAll('_', ' ')}
+                                  </span>
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                                      ev.status === 'success'
+                                        ? 'bg-emerald-500/15 text-emerald-300'
+                                        : 'bg-rose-500/15 text-rose-300'
+                                    }`}
+                                  >
+                                    {ev.status}
+                                  </span>
+                                </div>
+                                <p className="mt-1 text-xs text-slate-400">{ev.description}</p>
+                                <p className="mt-1 text-[10px] text-slate-500">
+                                  {formatDate(ev.created_at)} · {ev.service}
+                                  {ev.http_status ? ` · HTTP ${ev.http_status}` : ''}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        </section>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {activeTab === 'runtime' && runtimeState && (
+                <div className="space-y-5">
+                  <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                    <RuntimeCard
+                      title="Suppression List (47xx)"
+                      value={`${runtimeState.suppression_list_count} blocked`}
+                      detail={runtimeState.suppressed_numbers.join(', ') || 'No suppressed destinations yet'}
+                    />
+                    <RuntimeCard
+                      title="NPA-NXX Number Cache (409)"
+                      value={`${Object.keys(runtimeState.provisioned_numbers).length} provisioned`}
+                      detail={`Pools: ${Object.entries(runtimeState.number_cache_pools).map(([k, v]) => `${k} (${v})`).join(' · ')}`}
+                    />
+                    <RuntimeCard
+                      title="Multi-Carrier Router (502/56xx)"
+                      value={runtimeState.active_carrier}
+                      detail={`Backups: ${runtimeState.backup_carriers.join(', ')} · Failovers: ${runtimeState.failover_count}`}
+                    />
+                    <RuntimeCard
+                      title="Token Bucket Queue (429)"
+                      value={`${runtimeState.contracted_mps} MPS`}
+                      detail={`Tokens: ${runtimeState.bucket_tokens} · Last backoff: ${runtimeState.last_backoff_ms}ms`}
+                    />
+                    <RuntimeCard
+                      title="Circuit Breaker & Balance Cache (503)"
+                      value={runtimeState.circuit_breaker.state}
+                      detail={`SUB-ACCT-001 Balance: $${((runtimeState.credit_balances_cents['SUB-ACCT-001'] || 0) / 100).toFixed(2)} · Fast-fails: ${runtimeState.circuit_breaker.fast_failed_count}`}
+                    />
+                    <RuntimeCard
+                      title="Async Webhook & Idempotency (504/409)"
+                      value={`${runtimeState.webhook_workers} workers · ${runtimeState.webhook_ack_latency_ms}ms ACK`}
+                      detail={`Queued: ${runtimeState.webhook_queue_depth} · Receipts: ${runtimeState.idempotency_receipts_count}`}
+                    />
+                  </div>
+
+                  {/* Pre-Flight & Middleware Normalization Tester */}
+                  <section className="rounded-2xl border border-slate-800 bg-[#0d1322] p-5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-semibold text-white">
+                          Pre-Flight Validation & Middleware E.164 Normalization Probe
+                        </h3>
+                        <p className="mt-0.5 text-xs text-slate-400">
+                          Tests strict header injection, E.164 coercion, landline/opt-out lookup, and suppression list blocking before hitting the provider API.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handlePreflightTest()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        Run Pre-Flight Probe
+                      </button>
+                    </div>
+                    <div className="mt-3 flex flex-wrap gap-3">
+                      <input
+                        value={rawPhone}
+                        onChange={e => setRawPhone(e.target.value)}
+                        placeholder="Phone number e.g. (415) 555-0199 or +14155550101"
+                        className="min-w-64 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                    {preflightResult && (
+                      <pre className="mt-3 overflow-x-auto rounded-xl border border-slate-800 bg-[#060911] p-4 font-mono text-xs text-emerald-300">
+                        {JSON.stringify(preflightResult, null, 2)}
+                      </pre>
+                    )}
+                  </section>
+                </div>
+              )}
+
+              {activeTab === 'ingest' && (
+                <section className="rounded-2xl border border-slate-800 bg-[#0d1322] p-5 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="text-sm font-semibold text-white">Production API Error Log Classifier</h3>
+                      <p className="mt-0.5 text-xs text-slate-400">
+                        Submit any Bandwidth/Telecom HTTP status & provider error code to execute the SRE classification rules live.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCustomLogIngest()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+                    >
+                      <Activity className="h-3.5 w-3.5" />
+                      Classify & Trigger Tool
+                    </button>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4 text-xs">
+                    <label className="block">
+                      <span className="text-slate-400">HTTP Status</span>
+                      <select
+                        value={logHttpStatus}
+                        onChange={e => setLogHttpStatus(Number(e.target.value))}
+                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-white"
+                      >
+                        {[400, 415, 401, 403, 422, 409, 429, 502, 503, 504].map(code => (
+                          <option key={code} value={code}>HTTP {code}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block">
+                      <span className="text-slate-400">Provider Error Code</span>
+                      <input
+                        value={logProviderCode}
+                        onChange={e => setLogProviderCode(e.target.value)}
+                        placeholder="e.g. 4720, 5601, 9901, 429"
+                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-white"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-slate-400">Endpoint</span>
+                      <input
+                        value={logEndpoint}
+                        onChange={e => setLogEndpoint(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-white"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-slate-400">Retry-After (s)</span>
+                      <input
+                        value={logRetryAfter}
+                        onChange={e => setLogRetryAfter(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-white"
+                      />
+                    </label>
+                  </div>
+
+                  {logIngestResult && (
+                    <div className="grid gap-4 lg:grid-cols-2">
+                      <div>
+                        <p className="mb-1.5 text-[11px] font-semibold uppercase text-blue-400">Strict SRE JSON</p>
+                        <pre className="overflow-x-auto rounded-xl border border-slate-800 bg-[#060911] p-4 font-mono text-xs text-blue-200">
+                          {JSON.stringify(logIngestResult.sre_output, null, 2)}
+                        </pre>
+                      </div>
+                      <div>
+                        <p className="mb-1.5 text-[11px] font-semibold uppercase text-emerald-400">Triggered Tool Telemetry</p>
+                        <pre className="overflow-x-auto rounded-xl border border-slate-800 bg-[#060911] p-4 font-mono text-xs text-emerald-300">
+                          {JSON.stringify(logIngestResult.execution_details, null, 2)}
+                        </pre>
+                      </div>
+                    </div>
+                  )}
+                </section>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function RuntimeCard({ title, value, detail }: { title: string; value: string; detail: string }) {
+  return (
+    <div className="rounded-xl border border-slate-800 bg-[#0d1322] p-4">
+      <div className="flex items-center justify-between">
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">{title}</p>
+        <RefreshCw className="h-3.5 w-3.5 text-slate-600" />
+      </div>
+      <p className="mt-2 text-base font-bold text-white">{value}</p>
+      <p className="mt-1 truncate text-xs text-slate-400" title={detail}>{detail}</p>
     </div>
   );
 }

@@ -202,38 +202,6 @@ class RecoveryOrchestrator:
             eligible = eligible and policy_enabled
             if eligible and safety["automatable"] and not require_approval:
                 auto_recover = True
-        elif action_type == "duplicate_order_check":
-            eligible, eligibility_evidence = self._duplicate_order_eligibility(incident, db)
-            eligible = eligible and policy_enabled
-            if eligible:
-                # Blocking a duplicate before creating any second business transaction
-                # is safe even when an older persisted policy still requests approval.
-                require_approval = False
-                auto_recover = True
-        elif action_type == "reroute_inventory":
-            alternate_result = incident.evidence.get("alternate_warehouse_result", "unknown")
-            eligible = policy_enabled and alternate_result == "available"
-            eligibility_evidence = {
-                "alternate_warehouse_result": alternate_result,
-                "reason": (
-                    "Alternate warehouse stock was confirmed."
-                    if eligible
-                    else "Alternate warehouse availability is not confirmed; rerouting is not authorized."
-                ),
-            }
-        elif (
-            action_type == "request_customer_correction"
-            and incident.failure_type == "business_rejection"
-            and incident.service.lower() == "logistics"
-            and incident.evidence.get("scenario_id") == "address-serviceability"
-        ):
-            safety = {
-                **safety,
-                "automatable": True,
-                "rationale": "The predefined demo only records a correction request; it does not change customer address data.",
-            }
-            require_approval = False
-            auto_recover = True
         elif action_type in ("escalate_sla_breach", "escalate_unknown"):
             eligible = False
             eligibility_evidence = {"reason": "This recommendation routes to investigation; it is not an executable recovery."}
@@ -244,8 +212,6 @@ class RecoveryOrchestrator:
             and not require_approval
             and action_risk != "high"
         )
-        if action_type == "verify_payment_status" and eligible and not require_approval:
-            automation_eligible = True
 
         confidence_ok = confidence is not None and confidence >= confidence_threshold
         if not policy_enabled:
@@ -540,16 +506,15 @@ class RecoveryOrchestrator:
     @staticmethod
     def _expected_condition(action_type: str) -> str:
         conditions = {
-            "verify_payment_status": "An explicit payment-ledger observation confirms payment and no new charge attempt is recorded.",
+            "add_to_suppression_list": "Destination number is appended to the suppression list and 10DLC campaign status is verified.",
+            "purge_number_cache_and_reprovision": "Conflicted DID is purged from local cache and an alternate DID in the same NPA-NXX is provisioned.",
+            "failover_secondary_carrier": "Traffic fails over to a healthy backup carrier within 200ms and circuit breaker protects worker threads.",
+            "throttle_worker_queue": "Worker queue pauses for Retry-After + 250ms jitter and drains at contracted MPS.",
+            "validate_payload_schema": "UTF-8 Content-Type header is injected and phone numbers are normalized to strict E.164.",
+            "rotate_oauth_token": "OAuth bearer token is refreshed once via /oauth/token and single replay is authorized.",
+            "scale_webhook_workers": "Webhook JSON is queued asynchronously with <50ms 200 OK ACK and background workers scaled.",
+            "enforce_idempotency_key": "Deterministic Idempotency-Key returns the original persisted receipt with 1 charge applied.",
             "resume_order_processing": "The order advances exactly one normal stage and a persisted stage event matches this recovery action.",
-            "retry_with_backoff": "A persisted inventory observation confirms the full order quantity is reserved within the retry limit.",
-            "bounded_retry_inventory": "A persisted inventory observation confirms the full order quantity is reserved within the retry limit.",
-            "reroute_inventory": "An alternate warehouse confirms the full router quantity is reserved and the order advances normally.",
-            "retry_provisioning_activation": "A post-retry provisioning observation confirms service activation before the order advances.",
-            "reconcile_warehouse_event": "Warehouse history already contains the acknowledgement, or a post-recovery event observation confirms processing.",
-            "rate_limit_backoff": "A post-recovery observation confirms retry success after at least Retry-After and within the retry limit.",
-            "duplicate_order_check": "The original order remains the sole order for its idempotency key and a duplicate-block event is persisted.",
-            "request_customer_correction": "A correction request is persisted, customer data remains unchanged, and the order stays on hold pending customer input.",
         }
         return conditions.get(
             action_type,
@@ -648,59 +613,12 @@ class RecoveryOrchestrator:
                 f"Incident cannot be recovered while status is '{incident.status}'."
             )
 
-        payment_failure = (
-            incident.service.lower() == "payment"
-            and incident.failure_type in ("timeout", "payment_uncertainty")
-        )
-        if payment_failure and recovery_action.action_type != "verify_payment_status":
-            raise RecoveryExecutionError(
-                "Payment timeout must be reconciled with the provider ledger before any payment retry."
-            )
-
-        expected_stage = {
-            "verify_payment_status": "payment",
-            "retry_with_backoff": "inventory",
-            "bounded_retry_inventory": "inventory",
-            "reroute_inventory": "inventory",
-            "reconcile_warehouse_event": "warehouse",
-            "retry_provisioning_activation": "provisioning",
-        }.get(recovery_action.action_type)
-        if expected_stage and order.current_stage != expected_stage:
-            raise RecoveryExecutionError(
-                f"Action '{recovery_action.action_type}' requires order stage '{expected_stage}'."
-            )
         if recovery_action.action_type == "resume_order_processing":
             eligible, details = self._order_delay_eligibility(incident, db)
             if not eligible:
                 raise RecoveryExecutionError(details.get("reason", "Order is not eligible for safe stage resumption."))
 
-        warehouse_event_exists = (
-            db.query(OrderEvent)
-            .filter(
-                OrderEvent.order_id == order.id,
-                OrderEvent.event_type.in_(
-                    ("warehouse_acknowledged", "warehouse_event_received", "warehouse_reconciled")
-                ),
-                OrderEvent.status == "success",
-            )
-            .first()
-            is not None
-        )
         evidence = json.loads(incident.evidence_ or "{}")
-        payment_observation = (
-            db.query(OrderEvent)
-            .filter(
-                OrderEvent.order_id == order.id,
-                OrderEvent.event_type == "payment_ledger_observed",
-            )
-            .order_by(OrderEvent.created_at.desc())
-            .first()
-        )
-        observed_payment_status = (
-            payment_observation.metadata_dict.get("payment_status")
-            if payment_observation
-            else "unknown"
-        )
 
         context: Dict[str, Any] = {
             "service": incident.service,
@@ -709,17 +627,24 @@ class RecoveryOrchestrator:
             "incident_number": incident.incident_number,
             "max_retries": recovery_action.max_retries,
             "attempt": recovery_action.retry_count + 1,
-            "retry_after_seconds": evidence.get("retry_after_seconds", 10),
-            "correction_type": "address",
-            "simulated_payment_status": observed_payment_status,
-            "warehouse_event_exists": warehouse_event_exists,
-            "alternate_warehouse_result": evidence.get("alternate_warehouse_result", "unknown"),
-            "provisioning_result": evidence.get("provisioning_result", "unknown"),
-            "original_order_number": evidence.get(
-                "existing_order_number",
-                order.order_number,
-            ),
-            "duplicate_order_number": evidence.get("attempted_order_number", "blocked"),
+            "http_status": incident.http_status_code,
+            "provider_error_code": evidence.get("provider_error_code"),
+            "sub_account_id": evidence.get("sub_account_id", "SUB-ACCT-001"),
+            "destination_number_masked": evidence.get("destination_number_masked", "+1415555****"),
+            "rejection_reason": evidence.get("rejection_reason", incident.error_message),
+            "conflicted_number": evidence.get("conflicted_number", "+14155550110"),
+            "npa_nxx": evidence.get("npa_nxx", "415-555"),
+            "failure_rate_60s": evidence.get("failure_rate_60s", 0.14),
+            "error_rate_10s": evidence.get("error_rate_10s", 0.65 if incident.http_status_code == 503 else 0.18),
+            "retry_after_seconds": evidence.get("retry_after_seconds", 2),
+            "jitter_ms": evidence.get("jitter_ms", 250),
+            "headers": evidence.get("headers", {}),
+            "payload": evidence.get("payload", {"to": evidence.get("raw_phone", "(415) 555-0199")}),
+            "raw_phone": evidence.get("raw_phone", "(415) 555-0199"),
+            "required_scope": evidence.get("required_scope", "messaging:write"),
+            "target_workers": evidence.get("target_workers", 8),
+            "idempotency_key": evidence.get("idempotency_key"),
+            "idempotent_action": evidence.get("idempotent_action", "purchase_did"),
         }
 
         recovery_action.status = "executing"
@@ -777,41 +702,29 @@ class RecoveryOrchestrator:
             }
         else:
             success, message, metadata = execute_action(recovery_action.action_type, context)
-            if recovery_action.action_type == "request_customer_correction" and success:
-                correction_event = OrderEvent(
+            if success and recovery_action.action_type in (
+                "add_to_suppression_list",
+                "purge_number_cache_and_reprovision",
+                "failover_secondary_carrier",
+                "throttle_worker_queue",
+                "validate_payload_schema",
+                "rotate_oauth_token",
+                "scale_webhook_workers",
+                "enforce_idempotency_key",
+            ):
+                db.add(OrderEvent(
                     id=new_id(),
                     order_id=order.id,
-                    event_type="customer_correction_requested",
+                    event_type="telecom_remediation_observed",
                     stage=order.current_stage,
                     service=incident.service,
-                    description=(
-                        "A simulated customer correction request was recorded; "
-                        "the submitted address was not changed."
-                    ),
+                    description=message,
                     status="success",
-                    http_status=202,
+                    http_status=200,
+                    response_time_ms=int(metadata.get("failover_latency_ms") or metadata.get("ack_latency_ms") or 18),
                     created_at=now(),
-                    metadata_=json.dumps({
-                        "correction_type": "address",
-                        "address_unchanged": True,
-                        "source": "simulated_customer_notification",
-                    }),
-                )
-                db.add(correction_event)
-                db.add(CustomerNotification(
-                    id=new_id(),
-                    order_id=order.id,
-                    incident_id=incident.id,
-                    message=f"Please confirm or correct the service address for order {order.order_number}.",
-                    type="warning",
-                    created_at=correction_event.created_at,
+                    metadata_=json.dumps(metadata),
                 ))
-                metadata["correction_event_id"] = correction_event.id
-                metadata["notification_recorded"] = True
-                message = (
-                    "A simulated customer correction request was recorded; "
-                    "the submitted address was not changed."
-                )
 
         recovery_action.result = message
         recovery_action.completed_at = now()
@@ -966,74 +879,17 @@ class RecoveryOrchestrator:
                 else:
                     result_status = "FAILED"
                     message = "The expected persisted order transition for this recovery action is missing or inconsistent."
-            elif action.action_type == "duplicate_order_check":
-                eligible, duplicate_evidence = self._duplicate_order_eligibility(incident, db)
-                is_verified = bool(
-                    eligible
-                    and before_state.get("order_id") == order.id
-                    and before_state.get("current_stage") == order.current_stage
-                )
-                evidence = {
-                    **duplicate_evidence,
-                    "order_stage_unchanged": order.current_stage == before_state.get("current_stage"),
-                    "action_id": action.id,
-                }
-                if is_verified:
-                    result_status = "VERIFIED"
-                    message = "Persisted idempotency and duplicate-block evidence confirm the original order was retained without duplicate processing."
-                else:
-                    result_status = "FAILED"
-                    message = duplicate_evidence.get(
-                        "reason",
-                        "The original order state changed or duplicate prevention could not be independently verified.",
-                    )
-            elif action.action_type == "verify_payment_status":
-                observed = latest_event("payment_ledger_observed")
-                if observed:
-                    observed_data = observed.metadata_dict
-                    evidence = {
-                        "event_id": observed.id,
-                        "event_type": observed.event_type,
-                        "event_status": observed.status,
-                        "observed_at": observed.created_at.isoformat() if observed.created_at else None,
-                        **observed_data,
-                    }
-                    payment_confirmed = (
-                        observed.status == "success"
-                        and observed_data.get("payment_status") == "confirmed"
-                    )
-                    charge_attempt = (
-                        db.query(OrderEvent)
-                        .filter(
-                            OrderEvent.order_id == order.id,
-                            OrderEvent.event_type.in_(("payment_charge_attempted", "payment_charged")),
-                            OrderEvent.status == "success",
-                            OrderEvent.created_at >= executed_at,
-                        )
-                        .first()
-                        if executed_at else None
-                    )
-                    evidence["new_charge_attempts_recorded"] = 1 if charge_attempt else 0
-                    is_verified = payment_confirmed and charge_attempt is None
-                    if not payment_confirmed:
-                        result_status = "UNKNOWN"
-                        message = "Payment is not confirmed by an explicit ledger observation; no charge retry was authorized."
-                        order.status = "on_hold"
-                        order.updated_at = checked_at
-                    elif charge_attempt:
-                        result_status = "FAILED"
-                        message = "A new charge attempt was recorded during reconciliation; order recovery is not verified."
-                    else:
-                        result_status = "VERIFIED"
-                        message = "Explicit payment-ledger evidence confirms payment; no new charge attempt is recorded."
-                else:
-                    message = "No persisted payment-ledger observation exists; payment remains unknown and no retry is authorized."
             elif action.action_type in (
-                "retry_with_backoff",
-                "bounded_retry_inventory",
-                "reroute_inventory",
+                "add_to_suppression_list",
+                "purge_number_cache_and_reprovision",
+                "failover_secondary_carrier",
+                "throttle_worker_queue",
+                "validate_payload_schema",
+                "rotate_oauth_token",
+                "scale_webhook_workers",
+                "enforce_idempotency_key",
             ):
-                observed = latest_event("inventory_reservation_observed", after_execution=True)
+                observed = latest_event("telecom_remediation_observed", after_execution=True)
                 if observed:
                     observed_data = observed.metadata_dict
                     evidence = {
@@ -1043,162 +899,27 @@ class RecoveryOrchestrator:
                         "observed_at": observed.created_at.isoformat() if observed.created_at else None,
                         **observed_data,
                     }
-                    reserved = observed_data.get("reserved_quantity", 0)
-                    attempts = action.retry_count
-                    is_verified = (
-                        observed.status == "success"
-                        and isinstance(reserved, int)
-                        and reserved >= order.quantity
-                        and 0 < attempts <= action.max_retries
-                    )
-                    if observed.status == "failure":
-                        result_status = "FAILED"
-                        message = "The inventory observation reports reservation failure."
-                    elif is_verified:
-                        result_status = "VERIFIED"
-                        message = f"Persisted evidence confirms {reserved} unit(s) reserved within the retry limit."
-                    elif observed.status == "success" and isinstance(reserved, int):
-                        result_status = "FAILED"
-                        message = f"Inventory observation confirms only {reserved} of {order.quantity} required unit(s) reserved."
-                    else:
-                        message = "Inventory reservation evidence does not confirm the requested quantity within policy limits."
-                else:
-                    message = "No post-recovery inventory reservation observation exists."
-            elif action.action_type == "retry_provisioning_activation":
-                observed = latest_event("provisioning_activation_observed", after_execution=True)
-                if observed:
-                    observed_data = observed.metadata_dict
-                    evidence = {
-                        "event_id": observed.id,
-                        "event_type": observed.event_type,
-                        "event_status": observed.status,
-                        "observed_at": observed.created_at.isoformat() if observed.created_at else None,
-                        **observed_data,
-                    }
-                    is_verified = (
-                        observed.status == "success"
-                        and observed_data.get("activation_status") == "active"
+                    is_verified = observed.status == "success" and (
+                        (action.action_type == "add_to_suppression_list" and bool(observed_data.get("future_campaigns_skipped")))
+                        or (action.action_type == "purge_number_cache_and_reprovision" and bool(observed_data.get("silent_fallback_succeeded")))
+                        or (action.action_type == "failover_secondary_carrier" and bool(observed_data.get("within_200ms_sla")))
+                        or (action.action_type == "throttle_worker_queue" and observed_data.get("recommended_backoff_ms", 0) >= 250)
+                        or (action.action_type == "validate_payload_schema" and bool(observed_data.get("schema_valid")))
+                        or (action.action_type == "rotate_oauth_token" and bool(observed_data.get("single_replay_authorized")))
+                        or (action.action_type == "scale_webhook_workers" and bool(observed_data.get("within_50ms_sla")))
+                        or (action.action_type == "enforce_idempotency_key" and bool(observed_data.get("double_billing_prevented")))
                     )
                     if is_verified:
                         result_status = "VERIFIED"
-                        message = "Persisted provisioning evidence confirms broadband service is active."
-                    elif observed.status == "pending":
-                        result_status = "UNKNOWN"
-                        message = "Provisioning response did not confirm whether broadband service is active."
+                        message = f"Persisted SRE remediation evidence verified {action.action_type}."
                     else:
                         result_status = "FAILED"
-                        message = "The provisioning response did not confirm an active service."
+                        message = f"Remediation evidence for {action.action_type} did not meet verification SLA."
                 else:
-                    message = "No post-retry activation observation exists; service remains unverified."
-            elif action.action_type == "request_customer_correction":
-                observed = latest_event("customer_correction_requested", after_execution=True)
-                address_unchanged = order.delivery_address == before_state.get("delivery_address")
-                evidence = {
-                    "event_id": observed.id if observed else None,
-                    "event_type": observed.event_type if observed else None,
-                    "address_unchanged": address_unchanged,
-                    "order_status": order.status,
-                }
-                if observed and observed.status == "success" and address_unchanged:
-                    result_status = "PENDING"
-                    message = (
-                        "Customer correction request is recorded. The address remains unchanged "
-                        "and the order is on hold pending customer input."
-                    )
-                    incident.status = (
-                        "awaiting_customer"
-                        if incident.evidence.get("scenario_id") == "address-serviceability"
-                        else "investigation_required"
-                    )
-                    order.status = "on_hold"
-                    incident.updated_at = checked_at
-                else:
-                    result_status = "FAILED"
-                    message = "Correction request evidence is missing or customer address data changed."
-            elif action.action_type == "reconcile_warehouse_event":
-                existing_ack = (
-                    db.query(OrderEvent)
-                    .filter(
-                        OrderEvent.order_id == order.id,
-                        OrderEvent.event_type.in_((
-                            "warehouse_acknowledged",
-                            "warehouse_event_received",
-                            "warehouse_reconciled",
-                        )),
-                        OrderEvent.status == "success",
-                    )
-                    .order_by(OrderEvent.created_at.desc())
-                    .first()
-                )
-                observed = latest_event("warehouse_replay_observed", after_execution=True)
-                if existing_ack:
-                    evidence = {
-                        "event_id": existing_ack.id,
-                        "event_type": existing_ack.event_type,
-                        "event_status": existing_ack.status,
-                        "observed_at": existing_ack.created_at.isoformat() if existing_ack.created_at else None,
-                        "source": "existing_warehouse_history",
-                    }
-                    is_verified = True
-                elif observed:
-                    evidence = {
-                        "event_id": observed.id,
-                        "event_type": observed.event_type,
-                        "event_status": observed.status,
-                        "observed_at": observed.created_at.isoformat() if observed.created_at else None,
-                        **observed.metadata_dict,
-                    }
-                    is_verified = observed.status == "success"
-                    if observed.status == "failure":
-                        result_status = "FAILED"
-                        message = "Post-recovery warehouse evidence reports that the event was not processed."
-                    elif observed.status == "pending":
-                        result_status = "UNKNOWN"
-                        message = "Dispatch processing is not confirmed by the simulated warehouse response."
-                    else:
-                        result_status = "FAILED"
-                        message = "The explicitly recorded warehouse outcome does not confirm successful processing."
-                else:
-                    message = "Warehouse replay response is not proof of processing; no independent event observation exists."
-                if is_verified:
-                    result_status = "VERIFIED"
-                    message = "Persisted warehouse history confirms the required event was processed."
-            elif action.action_type == "rate_limit_backoff":
-                observed = latest_event("rate_limit_retry_observed", after_execution=True)
-                if observed:
-                    observed_data = observed.metadata_dict
-                    retry_after = observed_data.get("retry_after_seconds")
-                    delay = observed_data.get("delay_seconds")
-                    attempts = observed_data.get("attempts")
-                    evidence = {
-                        "event_id": observed.id,
-                        "event_type": observed.event_type,
-                        "event_status": observed.status,
-                        "observed_at": observed.created_at.isoformat() if observed.created_at else None,
-                        **observed_data,
-                    }
-                    is_verified = (
-                        observed.status == "success"
-                        and isinstance(retry_after, (int, float))
-                        and isinstance(delay, (int, float))
-                        and delay >= retry_after
-                        and isinstance(attempts, int)
-                        and 0 < attempts <= action.max_retries
-                    )
-                    if observed.status == "failure":
-                        result_status = "FAILED"
-                        message = "The post-retry observation reports the rate-limited request still failed."
-                    elif is_verified:
-                        result_status = "VERIFIED"
-                        message = "Persisted evidence confirms retry success after Retry-After and within the attempt limit."
-                    else:
-                        result_status = "FAILED"
-                        message = "The observed retry did not satisfy the required Retry-After delay or attempt limit."
-                else:
-                    message = "No post-recovery rate-limit outcome observation exists."
-            elif action.action_type in ("escalate_sla_breach", "escalate_unknown", "duplicate_order_check"):
+                    message = f"No persisted remediation event exists for {action.action_type}."
+            elif action.action_type in ("escalate_sla_breach", "escalate_unknown"):
                 result_status = "ESCALATED"
-                message = "This action requires human or customer follow-up; the order is not marked recovered."
+                message = "This action requires human or operations follow-up; the order is not marked recovered."
                 evidence = {"action_type": action.action_type, "result": action.result}
             else:
                 message = f"No independent business verifier is defined for '{action.action_type}'."

@@ -57,11 +57,11 @@ const viewTitles: Record<View, { title: string; subtitle: string }> = {
 };
 
 const initialOrder: CreateOrderRequest = {
-  customer_name: 'Demo Customer',
-  customer_email: 'demo@example.com',
-  product: 'Broadband Premium',
+  customer_name: 'Apex Telecom Tenant',
+  customer_email: 'sre@telecom-portal.io',
+  product: '10DLC A2P Campaign',
   quantity: 1,
-  delivery_address: '10 Demo Street, London, SW1A 1AA',
+  delivery_address: 'SUB-ACCT-001 · US-WEST-1',
 };
 
 function messageFromError(error: unknown): string {
@@ -238,32 +238,13 @@ export default function OperationsPage({ view }: { view: View }) {
     [incidents, selectedOrderId],
   );
   const unresolvedDuplicate = selectedOrderIncidents.some(
-    (incident) => incident.failure_type === 'duplicate_order' && incident.status !== 'resolved',
+    (incident) => incident.failure_type === 'duplicate_billing' && incident.status !== 'resolved',
   );
   const injectionRestricted = selectedOrder?.status === 'on_hold' || unresolvedDuplicate;
   const businessOutcomeOptions = useMemo((): Array<{ value: BusinessOutcome; label: string }> => {
-    if (selectedIncident?.failure_type === 'timeout') {
-      return [
-        { value: 'payment_unknown', label: 'Payment status unknown (safe hold)' },
-        { value: 'payment_confirmed', label: 'Ledger confirms payment' },
-        { value: 'payment_not_found', label: 'Ledger reports no matching payment' },
-      ];
-    }
-    if (selectedIncident?.failure_type === 'api_error' && selectedIncident.service.toLowerCase() === 'inventory') {
-      return [
-        { value: 'inventory_reserved', label: 'Inventory reservation confirmed' },
-        { value: 'inventory_unavailable', label: 'Inventory remains unavailable' },
-      ];
-    }
-    if (selectedIncident?.failure_type === 'missing_event') {
-      return [
-        { value: 'warehouse_event_processed', label: 'Warehouse history confirms event processed' },
-        { value: 'warehouse_event_missing', label: 'Warehouse event still missing' },
-      ];
-    }
     if (selectedIncident?.failure_type === 'rate_limit') {
       return [
-        { value: 'rate_limit_retry_succeeded', label: 'Retry succeeded after delay' },
+        { value: 'rate_limit_retry_succeeded', label: 'Retry succeeded after Retry-After + jitter' },
         { value: 'rate_limit_retry_failed', label: 'Retry still failed' },
       ];
     }
@@ -598,7 +579,7 @@ export default function OperationsPage({ view }: { view: View }) {
                 <input aria-label="Customer name" className="rounded-lg border border-slate-200 px-3 py-2 text-sm" placeholder="Customer name" value={orderForm.customer_name} onChange={(event) => setOrderForm({ ...orderForm, customer_name: event.target.value })} required />
                 <input aria-label="Customer email" type="email" className="rounded-lg border border-slate-200 px-3 py-2 text-sm" placeholder="Customer email" value={orderForm.customer_email} onChange={(event) => setOrderForm({ ...orderForm, customer_email: event.target.value })} required />
                 <select aria-label="Product" className="rounded-lg border border-slate-200 px-3 py-2 text-sm" value={orderForm.product} onChange={(event) => setOrderForm({ ...orderForm, product: event.target.value })}>
-                  {['Broadband Starter', 'Broadband Premium', 'Wi-Fi Router', 'Smart Home Bundle', 'Fibre Booster'].map((product) => <option key={product}>{product}</option>)}
+                  {['10DLC A2P Campaign', 'DID Number Provisioning', 'SIP Trunk Failover Route', 'High-MPS Messaging Burst', 'Webhook DLR Pipeline'].map((product) => <option key={product}>{product}</option>)}
                 </select>
                 <input aria-label="Quantity" type="number" min="1" max="99" className="rounded-lg border border-slate-200 px-3 py-2 text-sm" value={orderForm.quantity} onChange={(event) => setOrderForm({ ...orderForm, quantity: Number(event.target.value) })} />
                 <input aria-label="Delivery address" className="rounded-lg border border-slate-200 px-3 py-2 text-sm sm:col-span-2" placeholder="Delivery address" value={orderForm.delivery_address} onChange={(event) => setOrderForm({ ...orderForm, delivery_address: event.target.value })} required />
@@ -719,9 +700,19 @@ export default function OperationsPage({ view }: { view: View }) {
             )}
             <Button disabled={!selectedOrderId || !selectedScenario || injectionRestricted} onClick={() => void injectSelectedFailure()}>Inject failure and start recovery</Button>
           </Panel>
-          <Panel title="Scenario coverage">
+          <Panel title="Telecom SRE Scenario Coverage">
             <ul className="grid gap-2 text-sm text-slate-600 sm:grid-cols-2">
-              {['Payment timeout (504) · reconcile before retry', 'Inventory unavailable (503) · bounded retry', 'Missing warehouse event · inspect history', 'Invalid address · customer correction only', 'Order delay / SLA breach · escalate', 'Duplicate order · prevent processing', 'Rate limit (429) · respect Retry-After'].map((item) => <li key={item} className="rounded-lg bg-slate-50 p-3">{item}</li>)}
+              {[
+                'Carrier rejection (47xx / 403 / 422) · pre-flight & suppression list',
+                'Number provisioning conflict (409) · cache purge & NPA-NXX fallback',
+                'Carrier downstream failure (56xx / 99xx / 502) · multi-carrier failover <200ms',
+                'Throughput throttling (429) · token bucket + Retry-After + 250ms jitter',
+                'Threadpool starvation (503) · atomic balance cache & circuit breaker',
+                'Header & schema validation (400 / 415) · E.164 & UTF-8 middleware',
+                'OAuth token expiration (401 / 403) · /oauth/token auto-refresh & single replay',
+                'Webhook timeout (504) · async queue ingest & 200 OK <50ms',
+                'Duplicate billing / provisioning · deterministic Idempotency-Key',
+              ].map((item) => <li key={item} className="rounded-lg bg-slate-50 p-3">{item}</li>)}
             </ul>
             <div className="mt-4"><Button secondary onClick={() => void detectStalledOrders()}>Scan for overdue or stalled orders</Button></div>
           </Panel>

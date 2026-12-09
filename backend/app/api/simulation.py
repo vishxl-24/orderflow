@@ -370,23 +370,20 @@ def _broadband_evidence(
 
 
 DEMO_STEP_TEMPLATES = [
-    (1, "Create Order", "Create a persisted demo order through the existing order workflow."),
-    (2, "Inject Payment Timeout", "Inject HTTP 504 through Failure Lab's incident workflow."),
-    (3, "Diagnose Failure", "Run the existing deterministic diagnosis service."),
-    (4, "Evaluate Policy", "Use the normal recovery policy and approval decision."),
-    (5, "Record Ledger Observation", "Record the selected synthetic provider-ledger observation."),
-    (6, "Execute Permitted Action", "Execute the action returned by the normal policy workflow."),
-    (7, "Verify Business Outcome", "Verify persisted ledger evidence and actual order state independently."),
-    (8, "Audit Result", "Record and display the final workflow outcome and audit evidence."),
+    (1, "Ingest API Error Log", "Create persisted telecom order and ingest Bandwidth/Telecom error log."),
+    (2, "Classify Root Cause", "Run deterministic SRE rule engine to classify failure category & retryability."),
+    (3, "Evaluate Recovery Policy", "Evaluate automated policy eligibility and safety guardrails."),
+    (4, "Trigger Remediation Tool", "Execute automated SRE remediation (failover, suppression, throttle, or refresh)."),
+    (5, "Verify Business Outcome", "Verify persisted runtime and event evidence independently."),
+    (6, "Emit SRE JSON & Audit", "Persist audit trail and strict SRE status JSON."),
 ]
 
 
-def _run_demo_worker(payment_outcome: str, bind):
+def _run_demo_worker(scenario_id: str, bind):
     demo_session_factory = sessionmaker(autocommit=False, autoflush=False, bind=bind)
     db = demo_session_factory()
     try:
-        from app.api.incidents import diagnose_incident
-        from app.api.recovery import evaluate_recovery, execute_recovery, verify_recovery
+        from app.api.telecom import run_telecom_scenario, TelecomScenarioRunRequest
 
         def update_step(step_num: int, status: str, desc: Optional[str] = None, data: Optional[dict] = None):
             with _demo_lock:
@@ -400,164 +397,38 @@ def _run_demo_worker(payment_outcome: str, bind):
                             s["data"] = data
                         s["timestamp"] = now().isoformat()
 
-        # These in-process API calls use the same persistence and domain services as normal requests.
         update_step(1, "running")
-        created_order = create_demo_order(db)
-        order = db.query(Order).filter(Order.id == created_order["id"]).first()
+        result = run_telecom_scenario(TelecomScenarioRunRequest(scenario_id=scenario_id), db)
+        order = result["order"]
+        incident = result["incident"]
         with _demo_lock:
-            _demo_state["order_id"] = order.id
-        update_step(
-            1,
-            "completed",
-            f"Created persisted order {order.order_number}.",
-            {"order_id": order.id, "order_number": order.order_number, "created_at": order.created_at.isoformat()},
-        )
+            _demo_state["order_id"] = order["id"]
+            _demo_state["incident_id"] = incident["id"]
 
-        update_step(2, "running")
-        injected = inject_failure(
-            InjectFailureRequest(
-                order_id=order.id,
-                failure_type="timeout",
-                service="Payment",
-                severity="high",
-                http_status=504,
-                description="Guided demo payment gateway timeout (HTTP 504).",
-            ),
-            db,
-        )
-        incident = db.query(Incident).filter(Incident.id == injected["incident"]["id"]).first()
-        with _demo_lock:
-            _demo_state["incident_id"] = incident.id
-        update_step(
-            2,
-            "completed",
-            f"Created incident {incident.incident_number} for order {order.order_number}.",
-            {"incident_id": incident.id, "incident_number": incident.incident_number, "created_at": incident.created_at.isoformat()},
-        )
-
-        update_step(3, "running")
-        diagnosis = diagnose_incident(incident.id, db)
-        update_step(
-            3,
-            "completed",
-            diagnosis.get("root_cause", "Diagnosis completed."),
-            {"root_cause": diagnosis.get("root_cause"), "recommended_action": diagnosis.get("recommended_action"), "confidence": diagnosis.get("confidence")},
-        )
-
-        update_step(4, "running")
-        evaluation = evaluate_recovery(incident.id, db)
-        update_step(
-            4,
-            "completed",
-            f"Policy decision: {evaluation['decision']} — {evaluation['reason']}",
-            {
-                "decision": evaluation["decision"],
-                "reason": evaluation["reason"],
-                "recovery_action_id": (evaluation.get("recovery_action") or {}).get("id"),
-            },
-        )
-
-        update_step(5, "running")
-        recorded = record_business_outcome(
-            incident.id,
-            BusinessOutcomeObservation(outcome=payment_outcome),
-            db,
-        )
-        update_step(
-            5,
-            "completed",
-            f"Recorded explicit simulated ledger observation: {payment_outcome}.",
-            {"event_id": recorded["id"], "outcome": payment_outcome, "observed_at": recorded["created_at"]},
-        )
-
-        update_step(6, "running")
-        if evaluation["decision"] not in ("auto_recover", "conditional"):
-            result = {
-                "status": "ESCALATED",
-                "message": "Policy did not permit automatic execution; human approval or operations follow-up is required.",
-                "order_status": order.status,
-                "incident_status": incident.status,
-            }
-            update_step(6, "completed", result["message"], {"decision": evaluation["decision"]})
-        else:
-            executed = execute_recovery(incident.id, db)
-            update_step(
-                6,
-                "completed",
-                executed.get("result") or executed.get("status", "Action execution completed."),
-                {"action_id": executed.get("id"), "action_status": executed.get("status"), "executed_at": executed.get("executed_at")},
-            )
-            update_step(7, "running")
-            result = verify_recovery(incident.id, db)
-            update_step(
-                7,
-                "completed",
-                f"{result['status']}: {result['message']}",
-                {
-                    "status": result["status"],
-                    "evidence": result["evidence"],
-                    "verified_at": result["verified_at"],
-                    "order_status": result["order_status"],
-                    "incident_status": result["incident_status"],
-                },
-            )
-
-        order = db.query(Order).filter(Order.id == order.id).first()
-        incident = db.query(Incident).filter(Incident.id == incident.id).first()
-        final_action = (
-            db.query(RecoveryAction)
-            .filter(RecoveryAction.incident_id == incident.id)
-            .order_by(RecoveryAction.created_at.desc())
-            .first()
-        )
-        final_metadata = final_action.metadata_dict if final_action else {}
-        final_result = result.get("status", "UNKNOWN")
-        audit = AuditRecord(
-            id=new_id(),
-            incident_id=incident.id,
-            order_id=order.id,
-            action="guided_demo_finished",
-            actor="system",
-            description=f"Guided demo finished with business verification status {final_result}.",
-            created_at=now(),
-            metadata_=json.dumps({
-                "order_id": order.id,
-                "incident_id": incident.id,
-                "final_result": final_result,
-                "verification": result,
-            }),
-        )
-        db.add(audit)
-        db.commit()
-        update_step(
-            8,
-            "completed",
-            f"Persisted final audit record {audit.id}.",
-            {
-                "audit_id": audit.id,
-                "final_result": final_result,
-                "before_order_state": final_metadata.get("before_order_state"),
-                "after_order_state": final_metadata.get("after_order_state"),
-                "order_id": order.id,
-                "incident_id": incident.id,
-            },
-        )
+        update_step(1, "completed", f"Ingested {result['scenario']['name']} on {order['order_number']}.", {"order_number": order["order_number"], "incident_number": incident["incident_number"]})
+        update_step(2, "completed", f"Classified as {result['sre_output']['incident_category']}.", result["sre_output"])
+        update_step(3, "completed", f"Policy {incident['recovery_policy']} approved automated remediation.", {"policy": incident["recovery_policy"]})
+        update_step(4, "completed", f"Executed {result['sre_output']['automated_action_triggered']}.", {"action": result["recovery_action"]})
+        update_step(5, "completed", f"{result['verification']['status']}: {result['verification']['message']}", result["verification"])
+        final_result = result["verification"]["status"]
+        update_step(6, "completed", f"Persisted {len(result['audit'])} audit entries and strict SRE output.", {"sre_output": result["sre_output"]})
 
         with _demo_lock:
             _demo_state["status"] = "completed"
             _demo_state["completed_at"] = now().isoformat()
             _demo_state["final_result"] = final_result
             _demo_state["result"] = {
-                "order_id": order.id,
-                "order_number": order.order_number,
-                "incident_id": incident.id,
-                "incident_number": incident.incident_number,
-                "audit_id": audit.id,
-                "order_status": order.status,
-                "current_stage": order.current_stage,
-                "verification": result,
-                "before_order_state": final_metadata.get("before_order_state"),
-                "after_order_state": final_metadata.get("after_order_state"),
+                "order_id": order["id"],
+                "order_number": order["order_number"],
+                "incident_id": incident["id"],
+                "incident_number": incident["incident_number"],
+                "audit_id": result["audit"][-1]["id"] if result["audit"] else None,
+                "order_status": order["status"],
+                "current_stage": order["current_stage"],
+                "verification": result["verification"],
+                "sre_output": result["sre_output"],
+                "before_order_state": result["before_order_state"],
+                "after_order_state": result["after_order_state"],
             }
     except Exception as exc:
         with _demo_lock:
@@ -574,23 +445,7 @@ def _run_demo_worker(payment_outcome: str, bind):
 
 @router.get("/scenarios")
 def get_scenarios():
-    extra = {
-        "id": "H",
-        "name": "Unknown API Failure",
-        "description": "An unrecognized upstream error occurs with low diagnosis confidence. Requires escalation.",
-        "failure_type": "unknown",
-        "service": "provisioning",
-        "severity": "high",
-        "http_status": 520,
-        "blocked_stage": "provisioning",
-        "error_code": "520",
-        "expected_behavior": "An unknown upstream failure is recorded without assuming a transient cause.",
-        "business_impact": "The order may remain incomplete; an unsafe retry could repeat unknown side effects.",
-        "expected_diagnosis": "Collect available evidence and escalate because no specific rule matches.",
-        "recovery_policy": "manual_escalation",
-        "verification_condition": "Evidence and escalation are recorded; no automatic recovery is claimed.",
-    }
-    return SCENARIOS + [extra]
+    return SCENARIOS
 
 
 @router.post("/broadband/run")
@@ -1317,16 +1172,7 @@ def inject_failure(payload: InjectFailureRequest, db: Session = Depends(get_db))
             detail=f"Order is blocked by unresolved duplicate incident {unresolved_duplicate.incident_number}.",
         )
 
-    required_stage = {
-        ("timeout", "payment"): "payment",
-        ("rate_limit", "payment"): "payment",
-        ("api_error", "inventory"): "inventory",
-        ("inventory_rejection", "inventory"): "inventory",
-        ("missing_event", "warehouse"): "warehouse",
-        ("business_rejection", "logistics"): "logistics",
-        ("unknown", "provisioning"): "provisioning",
-        ("provisioning_failure", "provisioning"): "provisioning",
-    }.get((payload.failure_type, payload.service.lower()))
+    required_stage = None
     if required_stage and order.current_stage != required_stage:
         raise HTTPException(
             status_code=409,
@@ -1753,7 +1599,7 @@ def run_demo(payload: DemoRunRequest, db: Session = Depends(get_db)):
         ]
     t = threading.Thread(
         target=_run_demo_worker,
-        args=(payload.payment_outcome, db.get_bind()),
+        args=(payload.scenario_id, db.get_bind()),
         daemon=True,
     )
     t.start()

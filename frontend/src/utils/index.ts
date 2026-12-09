@@ -123,16 +123,17 @@ export function getServiceStatusDot(status: ServiceStatus): string {
 
 export function getFailureTypeLabel(type: string): string {
   const labels: Record<string, string> = {
-    api_error: 'API Error',
-    timeout: 'Timeout',
-    rate_limit: 'Rate Limit',
+    carrier_rejection: 'Carrier Rejection (47xx / 403 / 422)',
+    number_provisioning_conflict: 'Number Provisioning Conflict (409)',
+    carrier_downstream_failure: 'Carrier Downstream Failure (56xx / 99xx / 502)',
+    rate_limit: 'Throughput Throttling (429)',
+    threadpool_starvation: 'Threadpool Starvation (503)',
+    schema_mismatch: 'Schema & Header Validation (400 / 415)',
+    auth_token_expired: 'OAuth Token / Scope Failure (401 / 403)',
+    webhook_timeout: 'Webhook Delivery Timeout (504)',
+    duplicate_billing: 'Duplicate Billing / Idempotency',
     order_delay: 'Order Delay',
     sla_breach: 'SLA Breach',
-    missing_event: 'Missing Event',
-    payment_uncertainty: 'Payment Uncertainty',
-    inventory_rejection: 'Inventory Rejection',
-    business_rejection: 'Business Rejection',
-    duplicate_order: 'Duplicate Order',
     unknown: 'Unknown',
   };
   return labels[type] || type;
@@ -163,14 +164,24 @@ export const ORDER_STAGES = [
   'completed',
 ];
 
-export const SERVICES = ['OMS', 'Payment', 'Inventory', 'Warehouse', 'Logistics', 'Provisioning'];
+export const SERVICES = [
+  '10dlc_compliance',
+  'number_provisioning',
+  'carrier_router',
+  'messaging_gateway',
+  'billing_cache',
+  'api_gateway',
+  'oauth_auth',
+  'webhook_consumer',
+  'billing_ledger',
+];
 
 export const PRODUCTS = [
-  { name: 'Broadband Starter', price: 29.99, type: 'subscription' },
-  { name: 'Broadband Premium', price: 49.99, type: 'subscription' },
-  { name: 'Wi-Fi Router', price: 79.99, type: 'one-time' },
-  { name: 'Smart Home Bundle', price: 149.99, type: 'one-time' },
-  { name: 'Fibre Booster', price: 19.99, type: 'subscription' },
+  { name: '10DLC A2P Campaign', price: 29.99, type: 'subscription' },
+  { name: 'DID Number Provisioning', price: 14.99, type: 'one-time' },
+  { name: 'SIP Trunk Failover Route', price: 79.99, type: 'subscription' },
+  { name: 'High-MPS Messaging Burst', price: 149.99, type: 'one-time' },
+  { name: 'Webhook DLR Pipeline', price: 19.99, type: 'subscription' },
 ];
 
 export const ADDRESSES = [

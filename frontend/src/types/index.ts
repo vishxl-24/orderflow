@@ -16,17 +16,17 @@ export type RiskLevel = 'low' | 'medium' | 'high';
 export type ServiceStatus = 'online' | 'degraded' | 'offline';
 
 export type FailureType =
-  | 'api_error'
-  | 'timeout'
+  | 'carrier_rejection'
+  | 'number_provisioning_conflict'
+  | 'carrier_downstream_failure'
   | 'rate_limit'
+  | 'threadpool_starvation'
+  | 'schema_mismatch'
+  | 'auth_token_expired'
+  | 'webhook_timeout'
+  | 'duplicate_billing'
   | 'order_delay'
   | 'sla_breach'
-  | 'missing_event'
-  | 'payment_uncertainty'
-  | 'inventory_rejection'
-  | 'business_rejection'
-  | 'duplicate_order'
-  | 'provisioning_failure'
   | 'unknown';
 
 export type IncidentStatus =
@@ -397,13 +397,123 @@ export interface Scenario {
   verification_condition?: string;
 }
 
-export type BroadbandScenarioId =
-  | 'payment-timeout'
-  | 'router-out-of-stock'
-  | 'duplicate-order'
-  | 'provisioning-failure'
-  | 'missing-dispatch-event'
-  | 'address-serviceability';
+export type TelecomScenarioId =
+  | 'carrier-rejection'
+  | 'number-provisioning-conflict'
+  | 'carrier-downstream-failover'
+  | 'throughput-throttling'
+  | 'threadpool-starvation'
+  | 'schema-header-mismatch'
+  | 'token-expiration-auth'
+  | 'webhook-delivery-timeout'
+  | 'duplicate-billing-idempotency';
+
+export interface TelecomScenario {
+  id: TelecomScenarioId;
+  code: string;
+  short_label: string;
+  category: string;
+  category_key: string;
+  name: string;
+  description: string;
+  failure_type: FailureType;
+  service: string;
+  severity: Severity;
+  http_status: number;
+  provider_error_code: string;
+  risk_level: RiskLevel;
+  recovery_policy: string;
+  recommended_action: string;
+  sre_tool: string;
+  blocked_stage: string;
+  error_code: string;
+  resolution_name: string;
+  expected_behavior: string;
+  business_impact: string;
+  expected_diagnosis: string;
+  verification_condition: string;
+}
+
+export interface SREOutputJson {
+  incident_category: string;
+  is_retryable: boolean;
+  recommended_backoff_ms: number;
+  automated_action_triggered: string;
+  customer_facing_message: string;
+}
+
+export interface TelecomRuntimeState {
+  suppression_list_count: number;
+  suppressed_numbers: string[];
+  number_cache_pools: Record<string, number>;
+  provisioned_numbers: Record<string, string>;
+  active_carrier: string;
+  backup_carriers: string[];
+  failover_count: number;
+  contracted_mps: number;
+  bucket_tokens: number;
+  last_backoff_ms: number;
+  rate_limit_queue_depth: number;
+  credit_balances_cents: Record<string, number>;
+  circuit_breaker: {
+    state: string;
+    error_rate_10s: number;
+    fast_failed_count: number;
+  };
+  normalized_requests_count: number;
+  oauth_tokens: Record<string, { status: string; refresh_count: number; scopes: string[] }>;
+  webhook_workers: number;
+  webhook_queue_depth: number;
+  webhook_ack_latency_ms: number;
+  idempotency_receipts_count: number;
+}
+
+export interface TelecomScenarioRun {
+  scenario_id: TelecomScenarioId;
+  scenario: TelecomScenario;
+  sre_output: SREOutputJson;
+  order: Order;
+  incident: Incident;
+  diagnosis: DiagnosisResult;
+  recovery_action: RecoveryAction | null;
+  verification: {
+    status: 'VERIFIED' | 'FAILED' | 'PENDING' | 'ESCALATED' | 'UNKNOWN';
+    message: string;
+    evidence: Record<string, unknown>;
+    verified_at?: string | null;
+  };
+  before_order_state: { status: string; current_stage: string; active_carrier: string };
+  after_order_state: { status: string; current_stage: string; active_carrier: string };
+  diagnostic_evidence: EvidenceItem[];
+  recovery_evidence: EvidenceItem[];
+  timeline: OrderEvent[];
+  audit: AuditRecord[];
+  runtime_state: TelecomRuntimeState;
+}
+
+export interface SRELiveLogIngestRequest {
+  http_status?: number;
+  provider_error_code?: string;
+  endpoint: string;
+  method: string;
+  sub_account_id: string;
+  destination_number_masked: string;
+  headers: Record<string, string>;
+  failure_rate_60s?: number;
+  error_rate_10s?: number;
+  is_auth_error?: boolean;
+  npa_nxx?: string;
+  idempotency_key?: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface SRELiveLogIngestResponse {
+  sre_output: SREOutputJson;
+  execution_details: Record<string, unknown>;
+  runtime_state: TelecomRuntimeState;
+}
+
+export type BroadbandScenarioId = TelecomScenarioId;
 
 export interface BroadbandScenarioRunRequest {
   scenario_id: BroadbandScenarioId;

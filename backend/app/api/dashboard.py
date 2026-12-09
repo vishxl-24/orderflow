@@ -63,9 +63,8 @@ def get_metrics(db: Session = Depends(get_db)):
         verification = action.metadata_dict.get("verification", {})
         evidence = verification.get("actual_evidence", {})
         if (
-            action.action_type == "verify_payment_status"
-            and evidence.get("payment_status") == "confirmed"
-            and evidence.get("new_charge_attempts_recorded") == 0
+            action.action_type == "enforce_idempotency_key"
+            and evidence.get("double_billing_prevented") is True
         ):
             duplicate_charges_prevented += 1
         if action.executed_at and verification.get("timestamp"):
@@ -223,26 +222,21 @@ def get_order_health(db: Session = Depends(get_db)):
 def get_failure_distribution(db: Session = Depends(get_db)):
     incidents = db.query(Incident).all()
     buckets = {
-        "API Failures": {"count": 0, "color": "#dc2626"},
-        "Order Delays": {"count": 0, "color": "#d97706"},
-        "Business Rejections": {"count": 0, "color": "#7c3aed"},
-        "Missing Events": {"count": 0, "color": "#2563eb"},
-        "Payment Issues": {"count": 0, "color": "#0d9488"},
+        "Telecom & Carrier": {"count": 0, "color": "#3b82f6"},
+        "Rate Limit & Spikes": {"count": 0, "color": "#f59e0b"},
+        "Payload & Auth": {"count": 0, "color": "#7c3aed"},
+        "Operational / SLA": {"count": 0, "color": "#0d9488"},
     }
     for inc in incidents:
         ft = inc.failure_type
-        if ft in ("api_error", "rate_limit", "unknown"):
-            buckets["API Failures"]["count"] += 1
-        elif ft in ("order_delay", "sla_breach"):
-            buckets["Order Delays"]["count"] += 1
-        elif ft in ("business_rejection", "inventory_rejection", "duplicate_order"):
-            buckets["Business Rejections"]["count"] += 1
-        elif ft == "missing_event":
-            buckets["Missing Events"]["count"] += 1
-        elif ft in ("timeout", "payment_uncertainty"):
-            buckets["Payment Issues"]["count"] += 1
+        if ft in ("carrier_rejection", "number_provisioning_conflict", "carrier_downstream_failure"):
+            buckets["Telecom & Carrier"]["count"] += 1
+        elif ft in ("rate_limit", "threadpool_starvation"):
+            buckets["Rate Limit & Spikes"]["count"] += 1
+        elif ft in ("schema_mismatch", "auth_token_expired", "webhook_timeout", "duplicate_billing"):
+            buckets["Payload & Auth"]["count"] += 1
         else:
-            buckets["API Failures"]["count"] += 1
+            buckets["Operational / SLA"]["count"] += 1
 
     return [
         {"name": name, "value": info["count"], "color": info["color"]}

@@ -390,11 +390,8 @@ class BusinessOutcomeObservation(MetaBase):
 
 
 class DemoRunRequest(MetaBase):
-    payment_outcome: Literal[
-        "payment_confirmed",
-        "payment_unknown",
-        "payment_not_found",
-    ] = "payment_unknown"
+    scenario_id: str = "carrier-downstream-failover"
+    payment_outcome: Optional[str] = None
 
 
 class DemoOrderCreate(MetaBase):

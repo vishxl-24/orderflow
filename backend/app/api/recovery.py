@@ -143,84 +143,21 @@ def evaluate_recovery(incident_id: str, db: Session = Depends(get_db)):
         has_business_observation = False
         if ra.action_type == "resume_order_processing":
             has_business_observation = True
-        elif ra.action_type == "duplicate_order_check":
-            has_business_observation = True
-        elif ra.action_type == "verify_payment_status":
+        elif ra.action_type in (
+            "add_to_suppression_list",
+            "purge_number_cache_and_reprovision",
+            "failover_secondary_carrier",
+            "throttle_worker_queue",
+            "validate_payload_schema",
+            "rotate_oauth_token",
+            "scale_webhook_workers",
+            "enforce_idempotency_key",
+        ):
             has_business_observation = (
                 db.query(OrderEvent)
                 .filter(
                     OrderEvent.order_id == inc.order_id,
-                    OrderEvent.event_type == "payment_ledger_observed",
-                )
-                .first()
-                is not None
-            )
-        elif ra.action_type in ("retry_with_backoff", "bounded_retry_inventory"):
-            has_business_observation = (
-                db.query(OrderEvent)
-                .filter(
-                    OrderEvent.order_id == inc.order_id,
-                    OrderEvent.event_type == "inventory_reservation_observed",
-                    OrderEvent.created_at >= ra.executed_at,
-                )
-                .first()
-                is not None
-            )
-        elif ra.action_type == "reroute_inventory":
-            has_business_observation = (
-                db.query(OrderEvent)
-                .filter(
-                    OrderEvent.order_id == inc.order_id,
-                    OrderEvent.event_type == "inventory_reservation_observed",
-                    OrderEvent.created_at >= ra.executed_at,
-                )
-                .first()
-                is not None
-            )
-        elif ra.action_type == "retry_provisioning_activation":
-            has_business_observation = (
-                db.query(OrderEvent)
-                .filter(
-                    OrderEvent.order_id == inc.order_id,
-                    OrderEvent.event_type == "provisioning_activation_observed",
-                    OrderEvent.created_at >= ra.executed_at,
-                )
-                .first()
-                is not None
-            )
-        elif ra.action_type == "request_customer_correction":
-            has_business_observation = (
-                db.query(OrderEvent)
-                .filter(
-                    OrderEvent.order_id == inc.order_id,
-                    OrderEvent.event_type == "customer_correction_requested",
-                    OrderEvent.created_at >= ra.executed_at,
-                )
-                .first()
-                is not None
-            )
-        elif ra.action_type == "reconcile_warehouse_event":
-            has_business_observation = (
-                db.query(OrderEvent)
-                .filter(
-                    OrderEvent.order_id == inc.order_id,
-                    OrderEvent.event_type.in_((
-                        "warehouse_acknowledged",
-                        "warehouse_event_received",
-                        "warehouse_reconciled",
-                        "warehouse_replay_observed",
-                    )),
-                    OrderEvent.status == "success",
-                )
-                .first()
-                is not None
-            )
-        elif ra.action_type == "rate_limit_backoff":
-            has_business_observation = (
-                db.query(OrderEvent)
-                .filter(
-                    OrderEvent.order_id == inc.order_id,
-                    OrderEvent.event_type == "rate_limit_retry_observed",
+                    OrderEvent.event_type == "telecom_remediation_observed",
                     OrderEvent.created_at >= ra.executed_at,
                 )
                 .first()

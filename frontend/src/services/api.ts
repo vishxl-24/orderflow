@@ -25,6 +25,11 @@ import type {
   InvestigationTask,
   BroadbandScenarioRun,
   BroadbandScenarioRunRequest,
+  TelecomScenario,
+  TelecomScenarioRun,
+  TelecomRuntimeState,
+  SRELiveLogIngestRequest,
+  SRELiveLogIngestResponse,
 } from '../types';
 
 const api = axios.create({
@@ -162,14 +167,45 @@ export const simulationApi = {
   getScenarios: () => api.get<Scenario[]>('/simulation/scenarios').then(r => r.data),
   runBroadbandScenario: (data: BroadbandScenarioRunRequest) =>
     api.post<BroadbandScenarioRun>('/simulation/broadband/run', data).then(r => r.data),
-  runDemo: (payment_outcome: 'payment_confirmed' | 'payment_unknown' | 'payment_not_found') =>
-    api.post<DemoState>('/simulation/run-demo', { payment_outcome }).then(r => r.data),
+  runDemo: (scenario_id = 'carrier-downstream-failover') =>
+    api.post<DemoState>('/simulation/run-demo', { scenario_id }).then(r => r.data),
   getDemoStatus: () =>
     api.get<DemoState>('/simulation/demo-status').then(r => r.data),
   resetDemo: () =>
     api.post<DemoState>('/simulation/reset-demo').then(r => r.data),
   processOrder: (orderId: string) =>
     api.post<Order>(`/simulation/process-order/${orderId}`).then(r => r.data),
+};
+
+// ─── Telecom SRE ──────────────────────────────────────────────────────────────
+export const telecomApi = {
+  getScenarios: () =>
+    api.get<{ scenarios: TelecomScenario[]; runtime_state: TelecomRuntimeState }>('/telecom/scenarios').then(r => r.data),
+  getState: () =>
+    api.get<TelecomRuntimeState>('/telecom/state').then(r => r.data),
+  resetRuntime: () =>
+    api.post<TelecomRuntimeState>('/telecom/reset-runtime').then(r => r.data),
+  preflightCheck: (data: { destination: string; campaign_id: string; headers?: Record<string, string>; text?: string }) =>
+    api.post<{
+      middleware_normalization: Record<string, unknown>;
+      preflight_validation: Record<string, unknown>;
+      runtime_state: TelecomRuntimeState;
+    }>('/telecom/preflight-check', data).then(r => r.data),
+  ingestLog: (data: SRELiveLogIngestRequest) =>
+    api.post<SRELiveLogIngestResponse>('/telecom/ingest-log', data).then(r => r.data),
+  runScenario: (data: {
+    scenario_id: string;
+    http_status?: number;
+    provider_error_code?: string;
+    retry_after_seconds?: number;
+    failure_rate_60s?: number;
+    error_rate_10s?: number;
+    raw_phone?: string;
+    npa_nxx?: string;
+    destination_number_masked?: string;
+    sub_account_id?: string;
+    idempotency_key?: string;
+  }) => api.post<TelecomScenarioRun>('/telecom/run-scenario', data).then(r => r.data),
 };
 
 // ─── Services ────────────────────────────────────────────────────────────────
