@@ -341,3 +341,38 @@ class Feedback(Base):
     created_at = Column(UTCDateTime(), default=now)
 
     incident = relationship("Incident", back_populates="feedback")
+
+
+class TelecomSuppressionEntry(Base):
+    __tablename__ = "telecom_suppression_entries"
+
+    id = Column(String, primary_key=True, index=True)
+    destination_number = Column(String, unique=True, nullable=False, index=True)
+    reason = Column(String, default="47xx_carrier_rejection")
+    sub_account_id = Column(String, default="SUB-ACCT-001")
+    campaign_status = Column(String, default="VERIFIED")
+    created_at = Column(UTCDateTime(), default=now)
+
+
+class TelecomNumberPool(Base):
+    __tablename__ = "telecom_number_pool"
+
+    id = Column(String, primary_key=True, index=True)
+    npa_nxx = Column(String, nullable=False, index=True)
+    phone_number = Column(String, unique=True, nullable=False, index=True)
+    status = Column(String, default="available")  # available | purged | provisioned
+    assigned_sub_account = Column(String, nullable=True)
+    updated_at = Column(UTCDateTime(), default=now, onupdate=now)
+
+
+class TelecomIdempotencyReceipt(Base):
+    __tablename__ = "telecom_idempotency_receipts"
+
+    id = Column(String, primary_key=True, index=True)
+    idempotency_key = Column(String, unique=True, nullable=False, index=True)
+    receipt_id = Column(String, nullable=False)
+    user_id = Column(String, default="SUB-ACCT-001")
+    action = Column(String, default="purchase_did")
+    amount_cents = Column(Integer, default=100)
+    charges_applied = Column(Integer, default=1)
+    created_at = Column(UTCDateTime(), default=now)

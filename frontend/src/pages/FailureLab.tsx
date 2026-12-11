@@ -14,6 +14,7 @@ import {
 import { telecomApi } from '../services/api';
 import type {
   SRELiveLogIngestResponse,
+  SREOutputJson,
   TelecomRuntimeState,
   TelecomScenario,
   TelecomScenarioId,
@@ -41,6 +42,27 @@ export default function FailureLab() {
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
   const [activeTab, setActiveTab] = useState<'trace' | 'runtime' | 'ingest'>('trace');
+  const [sseConnected, setSseConnected] = useState(false);
+  const [autoStreamRunning, setAutoStreamRunning] = useState(false);
+  const [liveCompletedIds, setLiveCompletedIds] = useState<Record<string, boolean>>({});
+  const [liveSreByScenario, setLiveSreByScenario] = useState<Record<string, {
+    sre_output: SREOutputJson;
+    execution_details: Record<string, unknown>;
+    api_evidence?: {
+      fault_api: Record<string, unknown>;
+      resolved_api: Record<string, unknown>;
+      how_it_differs: string;
+      how_resolution_was_done: string[];
+    };
+  }>>({});
+  const [liveFeed, setLiveFeed] = useState<Array<{
+    id: string;
+    type: string;
+    category: string;
+    tool: string;
+    detail: string;
+    at: string;
+  }>>([]);
 
   // Interactive scenario parameters
   const [retryAfterSeconds, setRetryAfterSeconds] = useState(2);
@@ -84,11 +106,84 @@ export default function FailureLab() {
     };
   }, []);
 
+  useEffect(() => {
+    const source = new EventSource('/api/telecom/stream');
+    source.onopen = () => setSseConnected(true);
+    source.onerror = () => setSseConnected(false);
+    source.onmessage = event => {
+      try {
+        const data = JSON.parse(event.data) as {
+          type: string;
+          runtime_state?: TelecomRuntimeState;
+          sre_output?: SREOutputJson;
+          execution_details?: Record<string, unknown>;
+          api_evidence?: {
+            fault_api: Record<string, unknown>;
+            resolved_api: Record<string, unknown>;
+            how_it_differs: string;
+            how_resolution_was_done: string[];
+          };
+          order_number?: string;
+          endpoint?: string;
+          http_status?: number;
+        };
+        if (data.runtime_state) {
+          setRuntimeState(data.runtime_state);
+        }
+        if (data.sre_output && (data.type === 'ingest_log' || data.type === 'scenario_resolved')) {
+          const toolToScenario: Record<string, TelecomScenarioId> = {
+            'tool:add_to_suppression_list': 'carrier-rejection',
+            'tool:purge_number_cache_and_reprovision': 'number-provisioning-conflict',
+            'tool:failover_secondary_carrier': data.http_status === 503 ? 'threadpool-starvation' : 'carrier-downstream-failover',
+            'tool:throttle_worker_queue': 'throughput-throttling',
+            'tool:validate_payload_schema': 'schema-header-mismatch',
+            'tool:rotate_oauth_token': 'token-expiration-auth',
+            'tool:scale_webhook_workers': 'webhook-delivery-timeout',
+            'tool:enforce_idempotency_key': 'duplicate-billing-idempotency',
+          };
+          const matchedId = (data as { scenario_id?: TelecomScenarioId }).scenario_id
+            || toolToScenario[data.sre_output.automated_action_triggered];
+          if (matchedId) {
+            setLiveCompletedIds(prev => ({ ...prev, [matchedId]: true }));
+            setLiveSreByScenario(prev => ({
+              ...prev,
+              [matchedId]: {
+                sre_output: data.sre_output!,
+                execution_details: data.execution_details || {},
+                api_evidence: data.api_evidence,
+              },
+            }));
+          }
+          setLiveFeed(prev => [
+            {
+              id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              type: data.type,
+              category: data.sre_output!.incident_category,
+              tool: data.sre_output!.automated_action_triggered,
+              detail: data.order_number
+                ? `${data.order_number} · ${data.sre_output!.recommended_backoff_ms}ms backoff`
+                : `HTTP ${data.http_status ?? '—'} · ${data.endpoint ?? '/api/telecom/ingest-log'}`,
+              at: new Date().toLocaleTimeString(),
+            },
+            ...prev.slice(0, 4),
+          ]);
+        }
+      } catch {
+        // ignore keepalive or malformed frames
+      }
+    };
+    return () => {
+      source.close();
+      setSseConnected(false);
+    };
+  }, []);
+
   const selectedScenario = useMemo(
     () => scenarios.find(s => s.id === selectedId) || scenarios[0] || null,
     [scenarios, selectedId],
   );
   const currentRun = runsByScenario[selectedId] || null;
+  const currentLiveSre = liveSreByScenario[selectedId] || null;
 
   async function triggerScenario(scenarioId: TelecomScenarioId) {
     setSelectedId(scenarioId);
@@ -190,6 +285,17 @@ export default function FailureLab() {
     }
   }
 
+  async function toggleAutoStream() {
+    try {
+      const endpoint = autoStreamRunning ? '/api/telecom/auto-stream/stop' : '/api/telecom/auto-stream/start';
+      const res = await fetch(endpoint, { method: 'POST' });
+      const data = (await res.json()) as { running: boolean };
+      setAutoStreamRunning(data.running);
+    } catch {
+      setError('Unable to toggle real-time auto-stream.');
+    }
+  }
+
   function copyJson(obj: unknown) {
     void navigator.clipboard.writeText(JSON.stringify(obj, null, 2));
     setCopied(true);
@@ -207,6 +313,14 @@ export default function FailureLab() {
                 <span className="h-1.5 w-1.5 rounded-full bg-blue-400 animate-pulse" />
                 Automated Telecom & API SRE Agent
               </span>
+              <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] ${
+                sseConnected
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                  : 'border-slate-700 bg-slate-900 text-slate-400'
+              }`}>
+                <span className={`h-1.5 w-1.5 rounded-full ${sseConnected ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
+                {sseConnected ? 'SSE Live' : 'SSE Connecting'}
+              </span>
               {runtimeState && (
                 <span className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-[11px] text-slate-300">
                   Active Route: <strong className="text-emerald-400">{runtimeState.active_carrier}</strong> · CB: <strong className={runtimeState.circuit_breaker.state === 'OPEN' ? 'text-amber-400' : 'text-emerald-400'}>{runtimeState.circuit_breaker.state}</strong>
@@ -221,6 +335,18 @@ export default function FailureLab() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void toggleAutoStream()}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+                autoStreamRunning
+                  ? 'bg-emerald-600 text-white shadow-[0_0_20px_rgba(16,185,129,0.35)] hover:bg-emerald-500'
+                  : 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5" />
+              {autoStreamRunning ? 'Auto-Stream: ON (Live)' : 'Start Real-Time Auto-Stream'}
+            </button>
             <button
               type="button"
               onClick={() => void runAllScenarios()}
@@ -248,6 +374,30 @@ export default function FailureLab() {
         </div>
       )}
 
+      {liveFeed.length > 0 && (
+        <div className="mx-6 mt-4 rounded-xl border border-emerald-500/30 bg-[#0b1322] px-4 py-2.5">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-semibold uppercase tracking-wider text-emerald-400">
+              Real-Time SSE Stream
+            </span>
+            <span className="text-slate-500">Latest {liveFeed.length} live event(s)</span>
+          </div>
+          <div className="mt-1.5 flex flex-wrap gap-2">
+            {liveFeed.map(item => (
+              <span
+                key={item.id}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/90 px-2.5 py-1 text-[11px] text-slate-200"
+              >
+                <span className="font-semibold text-blue-300">{item.category}</span>
+                <span className="text-slate-500">→</span>
+                <span className="font-mono text-emerald-300">{item.tool}</span>
+                <span className="text-slate-500">({item.detail} · {item.at})</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Main Split Console: Photo-inspired Left Use-Case Rail + Right Workspace */}
       <div className="grid gap-6 p-6 lg:grid-cols-[290px_minmax(0,1fr)]">
         {/* LEFT RAIL — Modeled after the uploaded screenshot */}
@@ -257,7 +407,7 @@ export default function FailureLab() {
               9 CORE USE CASES
             </span>
             <span className="text-[10px] font-medium text-slate-500">
-              {Object.keys(runsByScenario).length}/9 Verified
+              {Object.keys({ ...runsByScenario, ...liveCompletedIds }).length}/9 Verified
             </span>
           </div>
 
@@ -279,7 +429,7 @@ export default function FailureLab() {
                     <div className="space-y-1.5">
                       {items.map(item => {
                         const isSelected = selectedId === item.id;
-                        const hasRun = Boolean(runsByScenario[item.id]);
+                        const hasRun = Boolean(runsByScenario[item.id] || liveCompletedIds[item.id]);
                         const pillLabel = isSelected ? 'Live' : hasRun ? 'Done' : 'Next';
                         return (
                           <button
@@ -507,7 +657,7 @@ export default function FailureLab() {
 
               {activeTab === 'trace' && (
                 <>
-                  {!currentRun ? (
+                  {!currentRun && !currentLiveSre ? (
                     <div className="rounded-2xl border border-dashed border-slate-800 bg-[#0b101d] p-10 text-center">
                       <ShieldAlert className="mx-auto h-8 w-8 text-blue-400/80" />
                       <p className="mt-3 text-sm font-medium text-slate-200">
@@ -517,7 +667,72 @@ export default function FailureLab() {
                         Click <strong>Trigger Error & Auto-Resolve</strong> above to run diagnosis, policy evaluation, automated SRE remediation, and strict JSON output.
                       </p>
                     </div>
-                  ) : (
+                  ) : !currentRun && currentLiveSre ? (
+                    <div className="space-y-5">
+                      <section className="rounded-2xl border border-blue-500/40 bg-[#0a1120] p-5 shadow-[0_0_30px_rgba(37,99,235,0.1)]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Terminal className="h-4 w-4 text-blue-400" />
+                            <h3 className="text-sm font-bold text-white">Strict SRE Agent JSON Output (Live SSE)</h3>
+                            <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300 border border-emerald-500/30">
+                              VERIFIED
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => copyJson(currentLiveSre.sre_output)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800"
+                          >
+                            <Copy className="h-3 w-3" />
+                            {copied ? 'Copied!' : 'Copy JSON'}
+                          </button>
+                        </div>
+                        <pre className="mt-3 overflow-x-auto rounded-xl border border-slate-800 bg-[#060911] p-4 font-mono text-xs leading-relaxed text-blue-200">
+                          {JSON.stringify(currentLiveSre.sre_output, null, 2)}
+                        </pre>
+                        <div className="mt-3 rounded-xl border border-slate-800 bg-slate-900/60 px-3.5 py-2.5 text-xs text-slate-300">
+                          <strong className="text-white">Customer-Facing UI Status:</strong>{' '}
+                          {currentLiveSre.sre_output.customer_facing_message}
+                        </div>
+                      </section>
+                      <section className="rounded-2xl border border-slate-800 bg-[#0d1322] p-5">
+                        <h3 className="text-sm font-semibold text-white">Automated Tool Execution Telemetry</h3>
+                        <pre className="mt-3 overflow-x-auto rounded-xl border border-slate-800 bg-[#060911] p-4 font-mono text-xs text-emerald-300">
+                          {JSON.stringify(currentLiveSre.execution_details, null, 2)}
+                        </pre>
+                      </section>
+                      {currentLiveSre.api_evidence && (
+                        <section className="rounded-2xl border border-slate-800 bg-[#0d1322] p-5 space-y-4">
+                          <div>
+                            <h3 className="text-sm font-semibold text-white">Fault API vs. Resolved API Evidence</h3>
+                            <p className="mt-1 text-xs text-blue-300">{currentLiveSre.api_evidence.how_it_differs}</p>
+                          </div>
+                          <div className="grid gap-4 lg:grid-cols-2">
+                            <div className="rounded-xl border border-rose-500/30 bg-rose-950/20 p-3.5">
+                              <p className="text-[10px] font-bold uppercase tracking-wider text-rose-400">Fault API (Before)</p>
+                              <pre className="mt-2 overflow-x-auto font-mono text-[11px] text-rose-200">
+                                {JSON.stringify(currentLiveSre.api_evidence.fault_api, null, 2)}
+                              </pre>
+                            </div>
+                            <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-3.5">
+                              <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Resolved API (After)</p>
+                              <pre className="mt-2 overflow-x-auto font-mono text-[11px] text-emerald-200">
+                                {JSON.stringify(currentLiveSre.api_evidence.resolved_api, null, 2)}
+                              </pre>
+                            </div>
+                          </div>
+                          <div>
+                            <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">How Resolution Was Done</p>
+                            <ol className="mt-1.5 list-inside list-decimal space-y-1 text-xs text-slate-300">
+                              {currentLiveSre.api_evidence.how_resolution_was_done.map((step, i) => (
+                                <li key={i}>{step}</li>
+                              ))}
+                            </ol>
+                          </div>
+                        </section>
+                      )}
+                    </div>
+                  ) : currentRun ? (
                     <div className="space-y-5">
                       {/* Strict SRE JSON Output Card */}
                       <section className="rounded-2xl border border-blue-500/40 bg-[#0a1120] p-5 shadow-[0_0_30px_rgba(37,99,235,0.1)]">
@@ -639,7 +854,7 @@ export default function FailureLab() {
                         </section>
                       </div>
                     </div>
-                  )}
+                  ) : null}
                 </>
               )}
 

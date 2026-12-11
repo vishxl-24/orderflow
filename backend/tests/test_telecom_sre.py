@@ -239,7 +239,8 @@ class TelecomSRETests(unittest.TestCase):
                 http_status=429,
                 provider_error_code="429",
                 headers={"Retry-After": "4", "X-Request-Id": "req-123"},
-            )
+            ),
+            db=self.db,
         )
         self.assertEqual(ingested["sre_output"]["incident_category"], "Rate Limit Exceeded")
         self.assertEqual(ingested["sre_output"]["recommended_backoff_ms"], 4250)

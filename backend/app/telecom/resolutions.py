@@ -50,6 +50,7 @@ class TelecomResolutionRuntime:
         }
     )
     provisioned_numbers: Dict[str, str] = field(default_factory=dict)
+    purged_numbers: set[str] = field(default_factory=set)
 
     # 3. Multi-carrier least-cost / failover routing
     active_carrier: str = "Bandwidth"
@@ -94,6 +95,95 @@ class TelecomResolutionRuntime:
 
     # 9. Deterministic idempotency receipt store
     idempotency_receipts: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    def hydrate_from_db(self, db) -> None:
+        """Load persisted suppression list, number pool, and idempotency receipts from SQLite."""
+        from app.models import TelecomIdempotencyReceipt, TelecomNumberPool, TelecomSuppressionEntry
+        from app.utils.helpers import new_id
+
+        with self._lock:
+            for row in db.query(TelecomSuppressionEntry).all():
+                self.suppression_list[row.destination_number] = {
+                    "number": row.destination_number,
+                    "reason": row.reason,
+                    "sub_account_id": row.sub_account_id,
+                    "10dlc_campaign_status": row.campaign_status,
+                    "added_at": row.created_at.timestamp() if row.created_at else time.time(),
+                }
+
+            if db.query(TelecomNumberPool).count() == 0:
+                for npa_nxx, numbers in self.number_cache.items():
+                    for num in numbers:
+                        db.add(TelecomNumberPool(id=new_id(), npa_nxx=npa_nxx, phone_number=num, status="available"))
+                db.commit()
+            else:
+                rebuilt_cache: Dict[str, List[str]] = {}
+                for row in db.query(TelecomNumberPool).all():
+                    if row.status == "available":
+                        rebuilt_cache.setdefault(row.npa_nxx, []).append(row.phone_number)
+                    elif row.status == "provisioned" and row.assigned_sub_account:
+                        self.provisioned_numbers[row.phone_number] = row.assigned_sub_account
+                for npa_nxx in self.number_cache:
+                    self.number_cache[npa_nxx] = rebuilt_cache.get(npa_nxx, [])
+
+            for rec in db.query(TelecomIdempotencyReceipt).all():
+                self.idempotency_receipts[rec.idempotency_key] = {
+                    "receipt_id": rec.receipt_id,
+                    "user_id": rec.user_id,
+                    "action": rec.action,
+                    "amount_cents": rec.amount_cents,
+                    "charges_applied": rec.charges_applied,
+                    "created_at": rec.created_at.timestamp() if rec.created_at else time.time(),
+                }
+
+    def persist_to_db(self, db) -> None:
+        """Write-through current suppression entries, number pool, and idempotency receipts to SQLite."""
+        from app.models import TelecomIdempotencyReceipt, TelecomNumberPool, TelecomSuppressionEntry
+        from app.utils.helpers import new_id
+
+        with self._lock:
+            for num, entry in self.suppression_list.items():
+                if not db.query(TelecomSuppressionEntry).filter_by(destination_number=num).first():
+                    db.add(TelecomSuppressionEntry(
+                        id=new_id(),
+                        destination_number=num,
+                        reason=str(entry.get("reason", "47xx_carrier_rejection")),
+                        sub_account_id=str(entry.get("sub_account_id", "SUB-ACCT-001")),
+                        campaign_status=str(entry.get("10dlc_campaign_status", "VERIFIED")),
+                    ))
+
+            for num in self.purged_numbers:
+                row = db.query(TelecomNumberPool).filter_by(phone_number=num).first()
+                if row:
+                    row.status = "purged"
+
+            for num, sub_acct in self.provisioned_numbers.items():
+                row = db.query(TelecomNumberPool).filter_by(phone_number=num).first()
+                if row:
+                    row.status = "provisioned"
+                    row.assigned_sub_account = sub_acct
+                else:
+                    npa_nxx = f"{num[2:5]}-{num[5:8]}" if len(num) >= 8 else "415-555"
+                    db.add(TelecomNumberPool(
+                        id=new_id(),
+                        npa_nxx=npa_nxx,
+                        phone_number=num,
+                        status="provisioned",
+                        assigned_sub_account=sub_acct,
+                    ))
+
+            for key, rec in self.idempotency_receipts.items():
+                if not db.query(TelecomIdempotencyReceipt).filter_by(idempotency_key=key).first():
+                    db.add(TelecomIdempotencyReceipt(
+                        id=new_id(),
+                        idempotency_key=key,
+                        receipt_id=rec["receipt_id"],
+                        user_id=rec["user_id"],
+                        action=rec["action"],
+                        amount_cents=rec["amount_cents"],
+                        charges_applied=rec["charges_applied"],
+                    ))
+            db.commit()
 
     def reset(self) -> None:
         """Restore initial runtime state for clean tests or demo resets."""
@@ -193,6 +283,7 @@ class TelecomResolutionRuntime:
                 clean_prefix = npa_nxx.replace("-", "")
                 pool = [f"+1{clean_prefix}{suffix}"]
             fallback_number = pool.pop(0)
+            self.purged_numbers.add(conflicted_number)
             self.number_cache[npa_nxx] = pool
             self.provisioned_numbers[fallback_number] = sub_account_id
             return {

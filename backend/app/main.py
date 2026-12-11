@@ -8,8 +8,9 @@ from fastapi.middleware.cors import CORSMiddleware
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BACKEND_DIR / ".env")
 
-from app.database import create_tables
+from app.database import SessionLocal, create_tables
 from app.seed.demo_data import seed_database
+from app.telecom.resolutions import telecom_runtime
 from app.api import (
     dashboard,
     orders,
@@ -29,6 +30,11 @@ from app.api import (
 async def lifespan(app: FastAPI):
     create_tables()
     seed_database()
+    db = SessionLocal()
+    try:
+        telecom_runtime.hydrate_from_db(db)
+    finally:
+        db.close()
     yield
 
 
